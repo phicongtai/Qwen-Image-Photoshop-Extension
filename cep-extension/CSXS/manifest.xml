@@ -2,6 +2,7 @@
 <ExtensionManifest Version="6.0" ExtensionBundleId="com.qwen.image.photoshop" ExtensionBundleVersion="1.0.0" ExtensionBundleName="Qwen Image AI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <ExtensionList>
     <Extension Id="com.qwen.image.photoshop.panel" Version="1.0.0" />
+    <Extension Id="com.qwen.image.photoshop.preview" Version="1.0.0" />
   </ExtensionList>
   <ExecutionEnvironment>
     <HostList>
@@ -44,6 +45,38 @@
             <MaxSize>
               <Height>1400</Height>
               <Width>640</Width>
+            </MaxSize>
+          </Geometry>
+          <Icons />
+        </UI>
+      </DispatchInfo>
+    </Extension>
+    <Extension Id="com.qwen.image.photoshop.preview">
+      <DispatchInfo>
+        <Resources>
+          <MainPath>./client/preview/preview.html</MainPath>
+          <CEFCommandLine>
+            <Parameter>--enable-nodejs</Parameter>
+            <Parameter>--mixed-context</Parameter>
+          </CEFCommandLine>
+        </Resources>
+        <Lifecycle>
+          <AutoVisible>true</AutoVisible>
+        </Lifecycle>
+        <UI>
+          <Type>Modeless</Type>
+          <Geometry>
+            <Size>
+              <Height>780</Height>
+              <Width>1180</Width>
+            </Size>
+            <MinSize>
+              <Height>480</Height>
+              <Width>680</Width>
+            </MinSize>
+            <MaxSize>
+              <Height>2160</Height>
+              <Width>3840</Width>
             </MaxSize>
           </Geometry>
           <Icons />

@@ -140,10 +140,17 @@ def check_xml_files(errors: list[str]) -> None:
         if runtime is None or runtime.attrib.get("Name") != "CSXS" or runtime.attrib.get("Version") != "6.0":
             errors.append("manifest.xml: RequiredRuntime CSXS 6.0 missing")
 
-        main_path = root.find(".//MainPath")
+        ext_ids = {ext.attrib.get("Id") for ext in root.findall(".//ExtensionList/Extension")}
+        for required_id in ("com.qwen.image.photoshop.panel", "com.qwen.image.photoshop.preview"):
+            if required_id not in ext_ids:
+                errors.append(f"manifest.xml: missing Extension Id {required_id}")
+
+        main_paths = {p.text for p in root.findall(".//MainPath") if p.text}
+        if "./client/index.html" not in main_paths:
+            errors.append("manifest.xml: missing MainPath ./client/index.html")
+        if "./client/preview/preview.html" not in main_paths:
+            errors.append("manifest.xml: missing MainPath ./client/preview/preview.html")
         script_path = root.find(".//ScriptPath")
-        if main_path is None or main_path.text != "./client/index.html":
-            errors.append("manifest.xml: MainPath must be ./client/index.html")
         if script_path is None or script_path.text != "./host/main.jsx":
             errors.append("manifest.xml: ScriptPath must be ./host/main.jsx")
 
@@ -218,35 +225,40 @@ def check_zero_hardcode(errors: list[str]) -> None:
 
 
 def check_dom_ids_and_assets(errors: list[str]) -> tuple[int, int]:
-    html_path = EXT_ROOT / "client" / "index.html"
-    if not html_path.exists():
-        errors.append("Missing client/index.html")
-        return 0, 0
-
-    html = html_path.read_text(encoding="utf-8")
-    html_ids = set(re.findall(r'\bid=["\']([^"\']+)["\']', html))
-
-    # Check local script and stylesheet references exist.
-    asset_refs = re.findall(r'(?:src|href)=["\'](\./[^"\']+)["\']', html)
-    for ref in asset_refs:
-        asset_path = (html_path.parent / ref).resolve()
-        if not asset_path.exists():
-            errors.append(f"Missing HTML asset reference in client/index.html: {ref}")
-
-    # Check getElementById("...") and el("...") calls in client/js/*.js.
+    pairs = [
+        (EXT_ROOT / "client" / "index.html", sorted((EXT_ROOT / "client" / "js").glob("*.js"))),
+        (EXT_ROOT / "client" / "preview" / "preview.html", sorted((EXT_ROOT / "client" / "preview").glob("*.js"))),
+    ]
     id_lookup_re = re.compile(r'(?:document\.getElementById|\bel)\(\s*["\']([^"\']+)["\']\s*\)')
+    total_ids = 0
     checked_lookups = 0
-    for js_file in sorted((EXT_ROOT / "client" / "js").glob("*.js")):
-        source = js_file.read_text(encoding="utf-8")
-        rel = js_file.relative_to(EXT_ROOT)
-        for match in id_lookup_re.finditer(source):
-            dom_id = match.group(1)
-            checked_lookups += 1
-            if dom_id not in html_ids:
-                line_no = source.count("\n", 0, match.start()) + 1
-                errors.append(f"Missing DOM id {dom_id!r} referenced in {rel}:{line_no}")
 
-    return len(html_ids), checked_lookups
+    for html_path, js_files in pairs:
+        if not html_path.exists():
+            errors.append(f"Missing HTML file: {html_path.relative_to(EXT_ROOT)}")
+            continue
+
+        html = html_path.read_text(encoding="utf-8")
+        html_ids = set(re.findall(r'\bid=["\']([^"\']+)["\']', html))
+        total_ids += len(html_ids)
+
+        asset_refs = re.findall(r'(?:src|href)=["\']((?:\./|\.\./)[^"\']+)["\']', html)
+        for ref in asset_refs:
+            asset_path = (html_path.parent / ref).resolve()
+            if not asset_path.exists():
+                errors.append(f"Missing HTML asset reference in {html_path.relative_to(EXT_ROOT)}: {ref}")
+
+        for js_file in js_files:
+            source = js_file.read_text(encoding="utf-8")
+            rel = js_file.relative_to(EXT_ROOT)
+            for match in id_lookup_re.finditer(source):
+                dom_id = match.group(1)
+                checked_lookups += 1
+                if dom_id not in html_ids:
+                    line_no = source.count("\n", 0, match.start()) + 1
+                    errors.append(f"Missing DOM id {dom_id!r} referenced in {rel}:{line_no}")
+
+    return total_ids, checked_lookups
 
 
 def main() -> int:

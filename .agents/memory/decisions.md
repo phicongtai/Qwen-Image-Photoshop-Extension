@@ -157,3 +157,11 @@
   2. Replace `layer.translate(new UnitValue(..., "px"))` with Photoshop ActionManager `move` using explicit `#Pxl` unit doubles (`moveActiveLayerByPx`) plus a post-move bounds verification pass (`anchorLayerExactPx`), executed **before** placing the layer inside the masked Layer Group.
   3. Scope `state.activeGroupName` with a 4-char session suffix (`[xxxx]`) and reset variation counters on each new draft session so new selections never inherit an older Layer Group mask.
 - **Rationale**: Fixes Photoshop import drift on high-DPI documents (e.g. 300 PPI vs 72 PPI `UnitValue("px")` scaling) and prevents new Edit/Fill results from being clipped by a previous session's group mask.
+
+## DEC-025: Wide-Context Draft Previews and Standalone CEP Modeless Preview Window
+- **Status**: Accepted
+- **Decision**:
+  1. Export an expanded surrounding slice (`context_preview.png`, padded ~95% / min `260px` around selection, capped at `1440px`) from Photoshop in `exportDualViewAssets`.
+  2. Composite each Stage 1 draft seamlessly onto that surrounding context slice on the backend (`build_draft_context_preview` using `composite_zero_bleed` with `grain_match=False`), returning `context_preview_path` per candidate, `context_before_path`, and normalized `context_mask_rect`.
+  3. Register a standalone `<Type>Modeless</Type>` CEP extension (`com.qwen.image.photoshop.preview`, default `1180x780`, resizable up to `3840x2160` with **Fullscreen** toggle) that renders outside the narrow docked panel with **Wide Context / Mask Crop**, **Before / After** (hold Space), **Mask Box** overlay, zoom/pan, candidate switcher, and direct **Apply Final HQ** back to the main panel via `CSEvent` + atomic `preview_state.json`.
+- **Rationale**: Lets users judge color, lighting, and geometry blending against the real surrounding photo at full screen size instead of a cramped cropped thumbnail inside the docked panel.

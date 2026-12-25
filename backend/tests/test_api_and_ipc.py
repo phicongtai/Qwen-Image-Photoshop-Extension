@@ -476,3 +476,41 @@ def test_edge_clipped_bbox_avoids_double_padding_tier_overshoot(tmp_path: Path) 
         # Clipped crop is 697x1526 (not unclipped padded 877x1788).
         assert plan["crop_w"] == 697
         assert plan["crop_h"] == 1526
+
+
+def test_draft_builds_wide_context_previews_and_mask_rect(tmp_path: Path) -> None:
+    """Draft endpoint composites wide-context previews and returns normalized mask rect."""
+    settings = _make_settings(tmp_path)
+    runner = MockSDRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+    crop_path, mask_path, overview_path = _create_crop_and_mask(tmp_path, 200, 200)
+    ctx_path = tmp_path / "context_preview.png"
+    Image.fromarray(np.full((400, 400, 4), [60, 70, 90, 255], dtype=np.uint8), mode="RGBA").save(ctx_path)
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_fill",
+                "prompt": "clean background",
+                "doc_w": 1000,
+                "doc_h": 1000,
+                "bbox": [300, 300, 500, 500],
+                "selection_bbox": [350, 350, 450, 450],
+                "context_bbox": [200, 200, 600, 600],
+                "context_preview_path": str(ctx_path),
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "global_overview_path": str(overview_path),
+                "num_candidates": 2,
+                "seed": 11,
+            },
+        )
+        assert res.status_code == 200
+        data = res.json()
+        assert data["context_before_path"] is not None
+        assert Path(data["context_before_path"]).is_file()
+        assert data["context_mask_rect"] == [0.375, 0.375, 0.625, 0.625]
+        for cand in data["candidates"]:
+            assert cand["context_preview_path"] is not None
+            assert Path(cand["context_preview_path"]).is_file()

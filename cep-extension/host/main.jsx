@@ -470,6 +470,55 @@ if (typeof JSON !== "object") {
         }
     }
 
+    function exportWideContextPreview(srcDoc, contextBbox, outFile, maxDim) {
+        var dupDoc = null;
+        try {
+            var ctxW = contextBbox[2] - contextBbox[0];
+            var ctxH = contextBbox[3] - contextBbox[1];
+            dupDoc = srcDoc.duplicate("__qwen_ctx_preview__", false);
+            app.activeDocument = dupDoc;
+            var i;
+            for (i = 0; i < dupDoc.layers.length; i++) {
+                if (dupDoc.layers[i].isBackgroundLayer) {
+                    dupDoc.layers[i].isBackgroundLayer = false;
+                }
+            }
+            removeExistingChannel(dupDoc, SELECTION_CHANNEL_NAME);
+            try {
+                dupDoc.selection.deselect();
+            } catch (deselCtxErr) {}
+            dupDoc.crop(makePxBounds(contextBbox));
+            if (dupDoc.bitsPerChannel !== BitsPerChannelType.EIGHT) {
+                dupDoc.bitsPerChannel = BitsPerChannelType.EIGHT;
+            }
+            if (dupDoc.mode !== DocumentMode.RGB) {
+                dupDoc.changeMode(ChangeMode.RGB);
+            }
+            var maxSide = ctxW > ctxH ? ctxW : ctxH;
+            var targetW = ctxW;
+            var targetH = ctxH;
+            if (maxDim && maxSide > maxDim) {
+                var scale = Number(maxDim) / Number(maxSide);
+                targetW = Math.max(1, Math.round(ctxW * scale));
+                targetH = Math.max(1, Math.round(ctxH * scale));
+                dupDoc.resizeImage(
+                    new UnitValue(targetW, "px"),
+                    new UnitValue(targetH, "px"),
+                    null,
+                    ResampleMethod.BICUBICAUTOMATIC
+                );
+            }
+            savePngRgba(dupDoc, outFile);
+            dupDoc.close(SaveOptions.DONOTSAVECHANGES);
+            return { ok: true, width: targetW, height: targetH };
+        } catch (err) {
+            if (dupDoc) {
+                try { dupDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (e2) {}
+            }
+            return { ok: false, error: String(err) };
+        }
+    }
+
     function exportGlobalOverview(srcDoc, outFile, maxDim) {
         var dupDoc = null;
         try {
@@ -770,6 +819,27 @@ if (typeof JSON !== "object") {
                         }
                     }
 
+                    var contextPreviewPath = "";
+                    var contextBbox = null;
+                    if (selBounds) {
+                        var cSelW = selBounds[2] - selBounds[0];
+                        var cSelH = selBounds[3] - selBounds[1];
+                        var padCtxX = Math.max(Math.round(cSelW * 0.95), 260);
+                        var padCtxY = Math.max(Math.round(cSelH * 0.95), 260);
+                        var cx1 = clampInt(selBounds[0] - padCtxX, 0, docW);
+                        var cy1 = clampInt(selBounds[1] - padCtxY, 0, docH);
+                        var cx2 = clampInt(selBounds[2] + padCtxX, 0, docW);
+                        var cy2 = clampInt(selBounds[3] + padCtxY, 0, docH);
+                        if (cx2 > cx1 && cy2 > cy1) {
+                            contextBbox = [cx1, cy1, cx2, cy2];
+                            var ctxFile = new File(workDir + "/context_preview.png");
+                            var ctxRes = exportWideContextPreview(doc, contextBbox, ctxFile, 1440);
+                            if (ctxRes.ok) {
+                                contextPreviewPath = ctxFile.fsName;
+                            }
+                        }
+                    }
+
                     /* Restore active document focus and original selection state cleanly. */
                     app.activeDocument = doc;
                     if (maskSource === "selection" && selBounds) {
@@ -794,6 +864,8 @@ if (typeof JSON !== "object") {
                         localMaskPath: maskFile.fsName,
                         globalOverviewPath: overviewPath,
                         skipGlobalOverview: skipOverview,
+                        contextPreviewPath: contextPreviewPath,
+                        contextBbox: contextBbox,
                         hasTransparency: hasDocumentTransparency(doc),
                         isExpand: isExpand
                     });

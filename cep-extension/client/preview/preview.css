@@ -1,0 +1,324 @@
+/* CSXS 6+ safe CSS for standalone floating preview window (no flexbox gap). */
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #14151a;
+  color: #e6e8f0;
+  font-family: "Segoe UI", Tahoma, Arial, sans-serif;
+  font-size: 12px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.hidden {
+  display: none !important;
+}
+
+.preview-root {
+  display: -webkit-flex;
+  display: flex;
+  -webkit-flex-direction: column;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+}
+
+.preview-topbar,
+.preview-bottombar {
+  display: -webkit-flex;
+  display: flex;
+  -webkit-align-items: center;
+  align-items: center;
+  -webkit-justify-content: space-between;
+  justify-content: space-between;
+  -webkit-flex-shrink: 0;
+  flex-shrink: 0;
+  background: #1c1e26;
+  padding: 8px 14px;
+}
+
+.preview-topbar {
+  border-bottom: 1px solid #2e313d;
+}
+
+.preview-bottombar {
+  border-top: 1px solid #2e313d;
+}
+
+.topbar-left,
+.topbar-center,
+.topbar-right,
+.bottom-left,
+.bottom-right {
+  display: -webkit-flex;
+  display: flex;
+  -webkit-align-items: center;
+  align-items: center;
+}
+
+.preview-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: #f3f4f8;
+  margin-right: 10px;
+  white-space: nowrap;
+}
+
+.seed-pill {
+  background: #282b36;
+  border: 1px solid #3c4050;
+  border-radius: 10px;
+  color: #b7bdd0;
+  font-size: 11px;
+  padding: 2px 8px;
+  margin-right: 8px;
+  white-space: nowrap;
+}
+
+.mode-pill {
+  background: #232a3a;
+  border: 1px solid #3b4b6b;
+  border-radius: 10px;
+  color: #8ab4ff;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 8px;
+  white-space: nowrap;
+}
+
+.btn-group {
+  display: -webkit-flex;
+  display: flex;
+  -webkit-align-items: center;
+  align-items: center;
+  background: #14151a;
+  border: 1px solid #2f3340;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.btn-group .tb-btn {
+  border: 0;
+  border-right: 1px solid #2f3340;
+  border-radius: 0;
+  background: transparent;
+}
+
+.btn-group .tb-btn:last-child {
+  border-right: 0;
+}
+
+.tb-btn {
+  background: #252833;
+  color: #d7dbe8;
+  border: 1px solid #383c4b;
+  border-radius: 6px;
+  padding: 5px 10px;
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tb-btn:hover {
+  background: #303444;
+  color: #ffffff;
+}
+
+.tb-btn.active {
+  background: #4e56d6;
+  border-color: #666ef0;
+  color: #ffffff;
+}
+
+.tb-btn:disabled {
+  opacity: 0.42;
+  cursor: default;
+}
+
+.tb-spaced {
+  margin-left: 8px;
+}
+
+.tb-close {
+  font-size: 15px;
+  line-height: 1;
+  padding: 4px 9px;
+}
+
+.zoom-label {
+  min-width: 44px;
+  text-align: center;
+  color: #9ea5ba;
+  font-size: 11px;
+  margin-left: 6px;
+}
+
+.preview-viewport {
+  position: relative;
+  -webkit-flex: 1 1 auto;
+  flex: 1 1 auto;
+  overflow: hidden;
+  background: #111216;
+  cursor: default;
+}
+
+.preview-viewport.can-pan {
+  cursor: grab;
+}
+
+.preview-viewport.panning {
+  cursor: grabbing;
+}
+
+.preview-viewport.is-rgba {
+  background-color: #20222b;
+  background-image:
+    linear-gradient(45deg, #2d303c 25%, transparent 25%),
+    linear-gradient(-45deg, #2d303c 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, #2d303c 75%),
+    linear-gradient(-45deg, transparent 75%, #2d303c 75%);
+  background-size: 20px 20px;
+  background-position: 0 0, 0 10px, 10px -10px, -10px 0;
+}
+
+.preview-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  display: -webkit-flex;
+  display: flex;
+  -webkit-align-items: center;
+  align-items: center;
+  -webkit-justify-content: center;
+  justify-content: center;
+  overflow: hidden;
+}
+
+.preview-image-box {
+  position: relative;
+  display: inline-block;
+  line-height: 0;
+  -webkit-transform-origin: center center;
+  transform-origin: center center;
+}
+
+.preview-img {
+  display: block;
+  max-width: none;
+  max-height: none;
+  box-shadow: 0 10px 36px rgba(0, 0, 0, 0.55);
+}
+
+.mask-overlay-box {
+  position: absolute;
+  border: 2px dashed rgba(114, 180, 255, 0.92);
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.55);
+  pointer-events: none;
+}
+
+.compare-badge {
+  position: absolute;
+  top: 14px;
+  left: 50%;
+  -webkit-transform: translateX(-50%);
+  transform: translateX(-50%);
+  background: rgba(20, 22, 30, 0.88);
+  border: 1px solid #f59e0b;
+  color: #fbbf24;
+  border-radius: 12px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.5px;
+  padding: 4px 12px;
+  pointer-events: none;
+}
+
+.preview-empty {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  -webkit-transform: translate(-50%, -50%);
+  transform: translate(-50%, -50%);
+  color: #8b92a8;
+  font-size: 13px;
+}
+
+.candidate-pills {
+  display: -webkit-flex;
+  display: flex;
+  -webkit-align-items: center;
+  align-items: center;
+  margin-left: 8px;
+  margin-right: 8px;
+}
+
+.candidate-pill {
+  background: #252833;
+  color: #c8cddc;
+  border: 1px solid #383c4b;
+  border-radius: 14px;
+  padding: 4px 10px;
+  font-size: 11px;
+  margin-right: 6px;
+  cursor: pointer;
+}
+
+.candidate-pill:last-child {
+  margin-right: 0;
+}
+
+.candidate-pill:hover {
+  background: #303444;
+  color: #ffffff;
+}
+
+.candidate-pill.active {
+  background: #6c5ce7;
+  border-color: #8d7ff7;
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.counter-label {
+  color: #9ea5ba;
+  font-size: 11px;
+  margin-left: 10px;
+  white-space: nowrap;
+}
+
+.shortcut-hint {
+  color: #7d849a;
+  font-size: 11px;
+  margin-right: 14px;
+  white-space: nowrap;
+}
+
+.btn-apply-hq {
+  background: linear-gradient(135deg, #6c5ce7, #4e6ef2);
+  color: #ffffff;
+  border: 0;
+  border-radius: 7px;
+  padding: 7px 16px;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-apply-hq:hover {
+  filter: brightness(1.08);
+}
+
+.btn-apply-hq:disabled {
+  opacity: 0.45;
+  cursor: default;
+}

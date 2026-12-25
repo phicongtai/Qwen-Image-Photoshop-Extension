@@ -91,8 +91,46 @@
         return "Unknown";
     };
 
+    function CSEvent(type, scope, appId, extensionId) {
+        this.type = type || "";
+        this.scope = scope || "APPLICATION";
+        this.appId = appId || "";
+        this.extensionId = extensionId || "";
+        this.data = "";
+    }
+
+    CSInterface.prototype.dispatchEvent = function (event) {
+        if (typeof global.__adobe_cep__ !== "undefined" && global.__adobe_cep__.dispatchEvent) {
+            if (typeof event.data === "object" && event.data !== null) {
+                event.data = JSON.stringify(event.data);
+            }
+            global.__adobe_cep__.dispatchEvent(event);
+        }
+    };
+
+    CSInterface.prototype.requestOpenExtension = function (extensionId, params) {
+        if (typeof global.__adobe_cep__ !== "undefined" && global.__adobe_cep__.requestOpenExtension) {
+            global.__adobe_cep__.requestOpenExtension(extensionId, params || "");
+            return true;
+        }
+        return false;
+    };
+
+    CSInterface.prototype.closeExtension = function () {
+        if (typeof global.__adobe_cep__ !== "undefined" && global.__adobe_cep__.closeExtension) {
+            global.__adobe_cep__.closeExtension();
+        }
+    };
+
+    CSInterface.prototype.resizeContent = function (width, height) {
+        if (typeof global.__adobe_cep__ !== "undefined" && global.__adobe_cep__.resizeContent) {
+            global.__adobe_cep__.resizeContent(Math.round(Number(width)), Math.round(Number(height)));
+        }
+    };
+
     CSInterface.prototype.THEME_COLOR_CHANGED_EVENT = "com.adobe.csxs.events.ThemeColorChanged";
 
     global.SystemPath = SystemPath;
     global.CSInterface = CSInterface;
+    global.CSEvent = CSEvent;
 })(window);

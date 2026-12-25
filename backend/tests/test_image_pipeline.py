@@ -16,6 +16,7 @@ from PIL import Image
 from backend.app.image_pipeline import (
     _exterior_ring_mask,
     alpha_safe_upscale,
+    build_draft_context_preview,
     calibrate_delta_lab,
     composite_zero_bleed,
     compute_inward_feather_mask,
@@ -557,3 +558,37 @@ def test_delta_lab_preserves_distinct_foreground_object_color() -> None:
     mean_before = gen[40:120, 40:120, :3].astype(np.float32).mean(axis=(0, 1))
     mean_after = corrected[40:120, 40:120, :3].astype(np.float32).mean(axis=(0, 1))
     assert float(np.linalg.norm(mean_after - mean_before)) < 2.0
+
+
+def test_build_draft_context_preview_places_masked_patch_and_preserves_surroundings() -> None:
+    """Wide-context preview places color-matched masked patch cleanly without touching exterior."""
+    context_rgba = np.full((300, 400, 4), [40, 80, 120, 255], dtype=np.uint8)
+    context_bbox = [100, 100, 500, 400]
+
+    local_crop = np.full((120, 120, 4), [40, 80, 120, 255], dtype=np.uint8)
+    anchor_bbox = [240, 190, 360, 310]
+
+    mask = np.zeros((120, 120), dtype=np.uint8)
+    mask[30:90, 30:90] = 255
+
+    draft = local_crop.copy()
+    draft[30:90, 30:90, :3] = [200, 90, 60]
+
+    out = build_draft_context_preview(
+        context_rgba=context_rgba,
+        context_bbox=context_bbox,
+        local_crop_rgba=local_crop,
+        local_mask=mask,
+        anchor_bbox=anchor_bbox,
+        draft_rgba=draft,
+        feather_px=2,
+        edge_blend=False,
+    )
+    assert out.shape == (300, 400, 4)
+    # Surrounding context far outside anchor_bbox stays untouched.
+    assert tuple(out[10, 10, :3]) == (40, 80, 120)
+    # Exterior inside anchor_bbox outside mask stays untouched.
+    assert tuple(out[100, 150, :3]) == (40, 80, 120)
+    # Interior of mask reflects generated draft patch (mapped to [140+30..140+90, 90+30..90+90]).
+    center_rgb = out[150, 200, :3]
+    assert center_rgb[0] > 180 and center_rgb[1] < 110 and center_rgb[2] < 80

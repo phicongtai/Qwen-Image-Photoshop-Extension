@@ -162,6 +162,8 @@ class DraftRequest(BaseModel):
     local_crop_path: str | None = None
     local_mask_path: str | None = None
     global_overview_path: str | None = None
+    context_preview_path: str | None = None
+    context_bbox: BBox | None = None
     ref_image_paths: list[str] = Field(
         default_factory=list,
         validation_alias=AliasChoices("ref_image_paths", "ref_images"),
@@ -207,6 +209,7 @@ class DraftCandidate(BaseModel):
     index: int = Field(ge=0)
     seed: int
     preview_path: str
+    context_preview_path: str | None = None
     width: int = Field(gt=0)
     height: int = Field(gt=0)
 
@@ -223,6 +226,8 @@ class DraftResponse(BaseModel):
     spatial_hint: str
     preserve_rgba: bool
     anchor_bbox: list[int] | None = None
+    context_before_path: str | None = None
+    context_mask_rect: list[float] | None = None
     session_path: str
 
 

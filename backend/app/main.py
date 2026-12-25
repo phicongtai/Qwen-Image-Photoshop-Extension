@@ -24,10 +24,12 @@ from .config import AppSettings, get_settings
 from .hardware import HardwareInfo, HardwareProfile, detect_hardware, resolve_profile
 from .image_pipeline import (
     alpha_safe_upscale,
+    build_draft_context_preview,
     composite_zero_bleed,
     compute_spatial_hint,
     exact_fit_rgba,
     has_transparency,
+    load_mask,
     load_rgba,
     prepare_global_overview,
     prepare_inpaint_mask_and_init,
@@ -638,6 +640,48 @@ class BackendService:
                 message=f"Generating {len(seeds)} draft candidates",
             )
 
+            context_before_path: Path | None = None
+            context_mask_rect: list[float] | None = None
+            ctx_rgba_arr = None
+            orig_crop_arr = None
+            orig_mask_arr = None
+            ctx_bbox_list: list[int] | None = None
+            if (
+                not is_asset_mode
+                and req.context_preview_path
+                and req.context_bbox is not None
+                and req.bbox is not None
+                and resolved_crop is not None
+                and resolved_mask is not None
+                and resolved_crop.is_file()
+                and resolved_mask.is_file()
+            ):
+                resolved_ctx = _resolve_portable_path(req.context_preview_path, self.settings)
+                if resolved_ctx is not None and resolved_ctx.is_file():
+                    ctx_rgba_arr = load_rgba(resolved_ctx)
+                    orig_crop_arr = load_rgba(resolved_crop)
+                    orig_mask_arr = load_mask(
+                        resolved_mask,
+                        target_size=(orig_crop_arr.shape[1], orig_crop_arr.shape[0]),
+                    )
+                    ctx_bbox_list = req.context_bbox.as_list()
+                    context_before_path = session_dir / "context_before.png"
+                    save_rgba(ctx_rgba_arr, context_before_path)
+                    hb = hint_bbox or req.bbox
+                    cx1, cy1, cx2, cy2 = ctx_bbox_list
+                    cw = float(max(1, cx2 - cx1))
+                    ch = float(max(1, cy2 - cy1))
+                    rx1 = max(0.0, min(1.0, (hb.x1 - cx1) / cw))
+                    ry1 = max(0.0, min(1.0, (hb.y1 - cy1) / ch))
+                    rx2 = max(0.0, min(1.0, (hb.x2 - cx1) / cw))
+                    ry2 = max(0.0, min(1.0, (hb.y2 - cy1) / ch))
+                    context_mask_rect = [
+                        round(rx1, 5),
+                        round(ry1, 5),
+                        round(rx2, 5),
+                        round(ry2, 5),
+                    ]
+
             candidates: list[DraftCandidate] = []
             for idx, seed in enumerate(seeds):
                 if self._is_cancelled(job_id):
@@ -686,11 +730,40 @@ class BackendService:
                         job_id, gen_req, preset, profile, on_progress=_on_progress
                     )
                 )
+                cand_context_path: str | None = None
+                if (
+                    ctx_rgba_arr is not None
+                    and orig_crop_arr is not None
+                    and orig_mask_arr is not None
+                    and ctx_bbox_list is not None
+                    and anchor_bbox is not None
+                ):
+                    try:
+                        ctx_comp = build_draft_context_preview(
+                            context_rgba=ctx_rgba_arr,
+                            context_bbox=ctx_bbox_list,
+                            local_crop_rgba=orig_crop_arr,
+                            local_mask=orig_mask_arr,
+                            anchor_bbox=anchor_bbox,
+                            draft_rgba=generated_path,
+                            feather_px=4,
+                            edge_blend=True,
+                        )
+                        ctx_out = drafts_dir / f"draft_{idx}_seed_{seed}_context.png"
+                        save_rgba(ctx_comp, ctx_out)
+                        cand_context_path = str(ctx_out)
+                    except Exception:
+                        logger.warning(
+                            "Failed to build wide context preview for draft %s",
+                            idx,
+                            exc_info=True,
+                        )
                 candidates.append(
                     DraftCandidate(
                         index=idx,
                         seed=seed,
                         preview_path=str(generated_path),
+                        context_preview_path=cand_context_path,
                         width=res_plan.draft_w,
                         height=res_plan.draft_h,
                     )
@@ -754,6 +827,8 @@ class BackendService:
                 "preserve_rgba": effective_preserve_rgba,
                 "spatial_hint": spatial_hint,
                 "plan": res_plan.model_dump(),
+                "context_before_path": str(context_before_path) if context_before_path is not None else None,
+                "context_mask_rect": context_mask_rect,
                 "candidates": [c.model_dump() for c in candidates],
                 "created_at": time.time(),
             }
@@ -772,6 +847,8 @@ class BackendService:
                 spatial_hint=spatial_hint,
                 preserve_rgba=effective_preserve_rgba,
                 anchor_bbox=anchor_bbox,
+                context_before_path=str(context_before_path) if context_before_path is not None else None,
+                context_mask_rect=context_mask_rect,
                 session_path=str(session_path),
             )
             self._update_job(

@@ -1,0 +1,74 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Qwen Preview</title>
+  <link rel="stylesheet" href="./preview.css" />
+</head>
+<body>
+  <div id="previewRoot" class="preview-root">
+    <!-- Top Toolbar -->
+    <header class="preview-topbar">
+      <div class="topbar-left">
+        <span id="previewTitle" class="preview-title">Preview</span>
+        <span id="previewSeedBadge" class="seed-pill hidden">--</span>
+        <span id="previewModeTag" class="mode-pill">Wide Context</span>
+      </div>
+
+      <div class="topbar-center">
+        <div class="btn-group" role="group" aria-label="View scope">
+          <button id="viewContextBtn" type="button" class="tb-btn active">Wide Context</button>
+          <button id="viewCropBtn" type="button" class="tb-btn">Mask Crop</button>
+        </div>
+
+        <button id="compareBtn" type="button" class="tb-btn tb-spaced" title="Hold Spacebar or click to compare Original vs Generated">Before / After</button>
+        <button id="maskBoxBtn" type="button" class="tb-btn active tb-spaced" title="Toggle dashed mask boundary box">Mask Box</button>
+      </div>
+
+      <div class="topbar-right">
+        <div class="btn-group" role="group" aria-label="Zoom">
+          <button id="zoomOutBtn" type="button" class="tb-btn" title="Zoom out (-)">-</button>
+          <button id="zoomFitBtn" type="button" class="tb-btn active" title="Fit to window (0)">Fit</button>
+          <button id="zoom100Btn" type="button" class="tb-btn" title="Actual pixels (1)">100%</button>
+          <button id="zoomInBtn" type="button" class="tb-btn" title="Zoom in (+)">+</button>
+        </div>
+        <span id="zoomReadout" class="zoom-label">Fit</span>
+        <button id="fullscreenBtn" type="button" class="tb-btn tb-spaced" title="Expand preview window to fill screen">Fullscreen</button>
+        <button id="closePreviewBtn" type="button" class="tb-btn tb-close tb-spaced" title="Close (Esc)">&times;</button>
+      </div>
+    </header>
+
+    <!-- Main Zoom/Pan Canvas -->
+    <main id="previewViewport" class="preview-viewport">
+      <div id="previewStage" class="preview-stage">
+        <div id="previewImageBox" class="preview-image-box">
+          <img id="previewImg" class="preview-img" alt="Preview" src="" draggable="false" />
+          <div id="maskOverlayBox" class="mask-overlay-box hidden"></div>
+        </div>
+        <div id="compareBadge" class="compare-badge hidden">BEFORE (ORIGINAL)</div>
+      </div>
+      <div id="previewEmptyState" class="preview-empty hidden">No preview loaded yet.</div>
+    </main>
+
+    <!-- Bottom Candidate Bar -->
+    <footer class="preview-bottombar">
+      <div class="bottom-left">
+        <button id="prevCandidateBtn" type="button" class="tb-btn">&lt; Prev</button>
+        <div id="candidatePills" class="candidate-pills"></div>
+        <button id="nextCandidateBtn" type="button" class="tb-btn">Next &gt;</button>
+        <span id="candidateCounter" class="counter-label">0 / 0</span>
+      </div>
+      <div class="bottom-right">
+        <span class="shortcut-hint">Scroll: Zoom &middot; Drag: Pan &middot; Hold Space: Before/After &middot; Arrows: Switch</span>
+        <button id="applyFinalBtn" type="button" class="btn-apply-hq hidden">Apply Final HQ</button>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Strict ES5 script load order -->
+  <script src="../lib/CSInterface.js"></script>
+  <script src="../js/config_loader.js"></script>
+  <script src="./preview.js"></script>
+</body>
+</html>

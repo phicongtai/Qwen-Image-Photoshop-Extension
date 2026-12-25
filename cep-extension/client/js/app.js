@@ -82,6 +82,8 @@
         lastDraftWasAsset: false,
         lastDraftPreserveRgba: false,
         draftCandidates: [],
+        contextBeforePath: "",
+        contextMaskRect: null,
         selectedDraftIndex: -1,
         activeGroupName: "",
         variationCount: 0,
@@ -938,7 +940,7 @@
             }
             if (i < state.draftCandidates.length) {
                 var c = state.draftCandidates[i];
-                var previewSrc = c.preview_path || c.image_path || c.path || c.url || "";
+                var previewSrc = c.context_preview_path || c.preview_path || c.image_path || c.path || c.url || "";
                 img.src = toFileUrl(previewSrc);
                 seedEl.textContent = "Seed " + String(c.seed);
                 removeClass(card, "hidden");
@@ -1184,26 +1186,102 @@
         renderLightboxFrame();
     }
 
+    function writePreviewState(payloadObj) {
+        var jsonText = "";
+        try {
+            jsonText = JSON.stringify(payloadObj || {});
+        } catch (serErr) {
+            return;
+        }
+        try {
+            if (typeof global.localStorage !== "undefined") {
+                global.localStorage.setItem("qwen_preview_state", jsonText);
+            }
+        } catch (lsErr) {
+            /* Ignore storage quota errors. */
+        }
+        var req = (global.QwenConfigLoader && global.QwenConfigLoader.getNodeRequire)
+            ? global.QwenConfigLoader.getNodeRequire()
+            : null;
+        if (req && state.config && state.config.ipcDir) {
+            try {
+                var fs = req("fs");
+                var pathMod = req("path");
+                if (!fs.existsSync(state.config.ipcDir)) {
+                    fs.mkdirSync(state.config.ipcDir);
+                }
+                var outPath = pathMod.join(state.config.ipcDir, "preview_state.json");
+                var tmpPath = outPath + ".tmp";
+                fs.writeFileSync(tmpPath, jsonText, "utf8");
+                fs.renameSync(tmpPath, outPath);
+            } catch (fsErr) {
+                /* Ignore file mirror failure; localStorage still holds state. */
+            }
+        }
+    }
+
+    function openFloatingOrLightbox(payloadObj, fallbackItems, startPos, isDraftMode) {
+        writePreviewState(payloadObj);
+        if (
+            typeof global.__adobe_cep__ !== "undefined" &&
+            state.cs &&
+            typeof state.cs.requestOpenExtension === "function"
+        ) {
+            if (typeof global.CSEvent === "function" && typeof state.cs.dispatchEvent === "function") {
+                var updEv = new global.CSEvent("com.qwen.image.preview.update", "APPLICATION");
+                updEv.data = JSON.stringify({ updatedAt: (new Date()).getTime() });
+                state.cs.dispatchEvent(updEv);
+            }
+            if (state.cs.requestOpenExtension("com.qwen.image.photoshop.preview", "")) {
+                return;
+            }
+        }
+        openLightbox(fallbackItems, startPos, isDraftMode);
+    }
+
     function openDraftLightbox(draftIndex) {
-        var items = [];
+        var richItems = [];
+        var fallbackItems = [];
         var startPos = 0;
         var i;
+        var cropBefore = (state.lastExport && state.lastExport.localCropPath) ? state.lastExport.localCropPath : "";
         for (i = 0; i < state.draftCandidates.length; i++) {
             var c = state.draftCandidates[i];
-            var p = c.preview_path || c.image_path || c.path || c.url || "";
-            if (!p) {
+            var cropP = c.preview_path || c.image_path || c.path || c.url || "";
+            var ctxP = c.context_preview_path || "";
+            if (!cropP && !ctxP) {
                 continue;
             }
             if (i === draftIndex) {
-                startPos = items.length;
+                startPos = richItems.length;
             }
-            items.push({
-                title: "Result " + String(i + 1) + "  (Seed " + String(c.seed) + ")",
-                path: p,
+            var titleStr = "Result " + String(i + 1) + "  (Seed " + String(c.seed) + ")";
+            richItems.push({
+                title: titleStr,
+                shortLabel: "Result " + String(i + 1),
+                contextPath: ctxP,
+                cropPath: cropP,
+                beforePath: state.contextBeforePath || "",
+                cropBeforePath: cropBefore,
+                maskRect: state.contextMaskRect || null,
+                draftIndex: i,
+                seed: c.seed
+            });
+            fallbackItems.push({
+                title: titleStr,
+                path: ctxP || cropP,
                 draftIndex: i
             });
         }
-        openLightbox(items, startPos, true);
+        var payloadObj = {
+            items: richItems,
+            activeIndex: startPos,
+            isDraft: true,
+            isRgba: !!state.lastDraftPreserveRgba,
+            sessionId: state.activeSessionId || "",
+            canApply: !!state.activeSessionId
+        };
+        openFloatingOrLightbox(payloadObj, fallbackItems, startPos, true);
     }
 
     function openInputPreviewLightbox(whichKey) {
@@ -1211,21 +1289,43 @@
             return;
         }
         var exp = state.lastExport;
-        var items = [];
+        var richItems = [];
+        var fallbackItems = [];
         var startPos = 0;
+        if (exp.contextPreviewPath) {
+            richItems.push({
+                title: "Wide Context Preview",
+                shortLabel: "Context",
+                contextPath: exp.contextPreviewPath,
+                cropPath: exp.contextPreviewPath
+            });
+            fallbackItems.push({ title: "Wide Context Preview", path: exp.contextPreviewPath });
+        }
         if (exp.localCropPath) {
-            if (whichKey === "crop") { startPos = items.length; }
-            items.push({ title: "Local Crop (" + String(exp.cropWidth) + "x" + String(exp.cropHeight) + ")", path: exp.localCropPath });
+            if (whichKey === "crop") { startPos = richItems.length; }
+            var cropTitle = "Local Crop (" + String(exp.cropWidth) + "x" + String(exp.cropHeight) + ")";
+            richItems.push({ title: cropTitle, shortLabel: "Crop", cropPath: exp.localCropPath });
+            fallbackItems.push({ title: cropTitle, path: exp.localCropPath });
         }
         if (exp.localMaskPath) {
-            if (whichKey === "mask") { startPos = items.length; }
-            items.push({ title: "Selection Mask (White = Edit)", path: exp.localMaskPath });
+            if (whichKey === "mask") { startPos = richItems.length; }
+            richItems.push({ title: "Selection Mask (White = Edit)", shortLabel: "Mask", cropPath: exp.localMaskPath });
+            fallbackItems.push({ title: "Selection Mask (White = Edit)", path: exp.localMaskPath });
         }
         if (exp.globalOverviewPath && !exp.skipGlobalOverview) {
-            if (whichKey === "overview") { startPos = items.length; }
-            items.push({ title: "Full Canvas Overview", path: exp.globalOverviewPath });
+            if (whichKey === "overview") { startPos = richItems.length; }
+            richItems.push({ title: "Full Canvas Overview", shortLabel: "Overview", cropPath: exp.globalOverviewPath });
+            fallbackItems.push({ title: "Full Canvas Overview", path: exp.globalOverviewPath });
         }
-        openLightbox(items, startPos, false);
+        var payloadObj = {
+            items: richItems,
+            activeIndex: startPos,
+            isDraft: false,
+            isRgba: false,
+            sessionId: "",
+            canApply: false
+        };
+        openFloatingOrLightbox(payloadObj, fallbackItems, startPos, false);
     }
 
     function handleGenerateDrafts() {
@@ -1320,6 +1420,8 @@
                     return;
                 }
                 setProgressStage("Decode", 100, "3 asset drafts ready");
+                state.contextBeforePath = "";
+                state.contextMaskRect = null;
                 var assetSessionId = res.session_id || assetJobId;
                 state.activeGroupName = "[Qwen Asset] " + assetShort + " [" + String(assetSessionId).slice(0, 4) + "]";
                 state.variationCount = 0;
@@ -1387,6 +1489,8 @@
                     local_crop_path: expRes.localCropPath,
                     local_mask_path: expRes.localMaskPath,
                     global_overview_path: expRes.globalOverviewPath || null,
+                    context_preview_path: expRes.contextPreviewPath || null,
+                    context_bbox: expRes.contextBbox || null,
                     skip_global_overview: !!expRes.skipGlobalOverview,
                     ref_images: refPaths,
                     bbox: expRes.bbox,
@@ -1426,6 +1530,8 @@
                         return;
                     }
                     setProgressStage("Decode", 100, "3 draft candidates ready");
+                    state.contextBeforePath = res.context_before_path || "";
+                    state.contextMaskRect = res.context_mask_rect || null;
                     var sessionId = res.session_id || jobId;
                     state.activeGroupName = sanitizeGroupName(prompt || "Remove") + " [" + String(sessionId).slice(0, 4) + "]";
                     state.variationCount = 0;
@@ -1814,6 +1920,29 @@
         el("hardwareProfileSelect").value = state.config.hardwareProfile || "auto";
 
         bindEvents();
+        if (state.cs && typeof state.cs.addEventListener === "function") {
+            state.cs.addEventListener("com.qwen.image.preview.select", function (ev) {
+                try {
+                    var parsed = (ev && typeof ev.data === "string") ? JSON.parse(ev.data) : (ev ? ev.data : null);
+                    if (parsed && parsed.draftIndex !== undefined) {
+                        selectDraftCard(Number(parsed.draftIndex));
+                    }
+                } catch (err) {
+                    /* Ignore malformed preview event. */
+                }
+            });
+            state.cs.addEventListener("com.qwen.image.preview.apply", function (ev) {
+                try {
+                    var parsed = (ev && typeof ev.data === "string") ? JSON.parse(ev.data) : (ev ? ev.data : null);
+                    if (parsed && parsed.draftIndex !== undefined) {
+                        selectDraftCard(Number(parsed.draftIndex));
+                    }
+                } catch (err) {
+                    /* Ignore malformed preview event. */
+                }
+                handleRenderFinalClick();
+            });
+        }
         renderRefTray();
         renderAssetRefTray();
         refreshDocumentContext();

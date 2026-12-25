@@ -903,3 +903,79 @@ def wrap_prompt_with_context(
             wrapped = f"{wrapped} {suffix}"
 
     return wrapped.strip()
+
+
+def build_draft_context_preview(
+    context_rgba: ImageInput,
+    context_bbox: list[int] | tuple[int, int, int, int] | Any,
+    local_crop_rgba: ImageInput,
+    local_mask: ImageInput,
+    anchor_bbox: list[int] | tuple[int, int, int, int] | Any,
+    draft_rgba: ImageInput,
+    feather_px: int = 4,
+    edge_blend: bool = True,
+) -> np.ndarray:
+    """Composite a draft candidate seamlessly onto a wider surrounding context slice.
+
+    Returns a contiguous uint8 RGBA array matching `context_rgba`'s dimensions so the
+    preview UI can display surrounding lighting, geometry, and blending fit accurately.
+    """
+    ctx = load_rgba(context_rgba).copy()
+    ctx_h, ctx_w = ctx.shape[:2]
+    cx1, cy1, cx2, cy2 = normalize_bbox(context_bbox)
+    ax1, ay1, ax2, ay2 = normalize_bbox(anchor_bbox)
+
+    orig_crop = load_rgba(local_crop_rgba)
+    orig_h, orig_w = orig_crop.shape[:2]
+
+    patch_rgba = composite_zero_bleed(
+        original_rgba=orig_crop,
+        generated_rgba=draft_rgba,
+        mask_alpha=local_mask,
+        crop_w=orig_w,
+        crop_h=orig_h,
+        feather_px=feather_px,
+        edge_blend=edge_blend,
+        grain_match=False,
+    )
+
+    sx = float(ctx_w) / float(cx2 - cx1)
+    sy = float(ctx_h) / float(cy2 - cy1)
+    tx1 = int(round((ax1 - cx1) * sx))
+    ty1 = int(round((ay1 - cy1) * sy))
+    tx2 = int(round((ax2 - cx1) * sx))
+    ty2 = int(round((ay2 - cy1) * sy))
+
+    target_w = tx2 - tx1
+    target_h = ty2 - ty1
+    if target_w <= 0 or target_h <= 0:
+        return ctx
+
+    fitted_patch = exact_fit_rgba(patch_rgba, target_w, target_h)
+
+    # Clip destination rectangle cleanly inside context bounds.
+    dx1 = max(0, tx1)
+    dy1 = max(0, ty1)
+    dx2 = min(ctx_w, tx2)
+    dy2 = min(ctx_h, ty2)
+    if dx2 <= dx1 or dy2 <= dy1:
+        return ctx
+
+    src_x1 = dx1 - tx1
+    src_y1 = dy1 - ty1
+    src_x2 = src_x1 + (dx2 - dx1)
+    src_y2 = src_y1 + (dy2 - dy1)
+
+    fg = fitted_patch[src_y1:src_y2, src_x1:src_x2].astype(np.float32)
+    bg = ctx[dy1:dy2, dx1:dx2].astype(np.float32)
+
+    fg_a = fg[:, :, 3:4] / 255.0
+    bg_a = bg[:, :, 3:4] / 255.0
+    out_a = fg_a + bg_a * (1.0 - fg_a)
+    safe_out_a = np.where(out_a > 1e-6, out_a, 1.0)
+    out_rgb = (fg[:, :, :3] * fg_a + bg[:, :, :3] * bg_a * (1.0 - fg_a)) / safe_out_a
+    out_rgb = np.where(out_a > 1e-6, out_rgb, 0.0)
+
+    ctx[dy1:dy2, dx1:dx2, :3] = np.clip(np.round(out_rgb), 0, 255).astype(np.uint8)
+    ctx[dy1:dy2, dx1:dx2, 3] = np.clip(np.round(out_a[:, :, 0] * 255.0), 0, 255).astype(np.uint8)
+    return np.ascontiguousarray(ctx)
