@@ -206,6 +206,7 @@ def plan_resolution(
     final_steps: int = 8,
     draft_steps: int = 4,
     vram_safety_cap: bool = False,
+    draft_tier: Literal["auto", "0.5K", "1K"] = "auto",
 ) -> ResolutionPlan:
     """Compute a mask-driven 4-tier resolution plan (`0.5K` -> `1K` -> `1.5K` -> `2K`).
 
@@ -285,8 +286,9 @@ def plan_resolution(
         downscale_fit = False
         upscale_factor = round(max(crop_w / final_w, crop_h / final_h), 4)
 
-    # Draft previews always run at the fast 0.5K tier matching the crop aspect ratio.
-    draft_w, draft_h = _resolve_tier_dims(MODEL_RENDER_TIERS[0], crop_w, crop_h)
+    # Draft previews run at 0.5K by default, or 1K when requested for large canvases.
+    draft_tier_obj = MODEL_RENDER_TIERS[1] if draft_tier == "1K" else MODEL_RENDER_TIERS[0]
+    draft_w, draft_h = _resolve_tier_dims(draft_tier_obj, crop_w, crop_h)
     draft_w = min(draft_w, final_w)
     draft_h = min(draft_h, final_h)
 

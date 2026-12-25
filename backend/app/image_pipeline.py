@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+import re
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -728,6 +729,31 @@ _NO_EXPAND_MODES = frozenset(
 )
 
 
+_LARGE_MASK_COVERAGE_THRESHOLD = 0.45
+
+
+def compute_mask_coverage(mask_alpha: ImageInput) -> float:
+    """Return fraction of non-zero mask pixels in `[0.0, 1.0]`."""
+    mask = load_mask(mask_alpha)
+    return float(np.count_nonzero(mask > 0)) / float(max(1, mask.size))
+
+
+def resolve_mask_context_mode(
+    requested_mode: str | None,
+    mask_coverage: float,
+    prompt: str,
+) -> Literal["preserve_scene", "gray_hole"]:
+    """Resolve whether `<image1>` should keep the original scene or mask with a gray hole."""
+    norm = (requested_mode or "auto").strip().lower()
+    if norm == "preserve_scene":
+        return "preserve_scene"
+    if norm == "gray_hole":
+        return "gray_hole"
+    if float(mask_coverage) >= _LARGE_MASK_COVERAGE_THRESHOLD and not is_remove_intent(prompt):
+        return "preserve_scene"
+    return "gray_hole"
+
+
 def resolve_mask_expand_px(
     mask_alpha: ImageInput,
     requested_expand_px: int | None = None,
@@ -738,8 +764,9 @@ def resolve_mask_expand_px(
     """Resolve safe outward mask expansion radius in pixels.
 
     - Returns `0` for non-inpaint/expand/asset modes or when `lock_original_alpha=True`.
+    - Returns `0` on Auto when mask covers `>= 45%` of crop (protects unmasked regions).
     - `requested_expand_px == 0` forces exact original mask (`0 px`).
-    - `None` or `< 0` computes `clamp(round(0.025 * min(sel_w, sel_h)), 8, 24)`.
+    - `None` or `< 0` computes `clamp(round(0.01 * min(sel_w, sel_h)), 2, 6)`.
     - Always caps to `max(0, max_ext - 12)` so Delta-LAB color calibration retains
       at least 12 px of untouched exterior pixels inside the crop.
     """
@@ -752,6 +779,13 @@ def resolve_mask_expand_px(
     inside = mask > 0
     outside = ~inside
     if not np.any(inside) or not np.any(outside):
+        return 0
+
+    coverage = float(np.count_nonzero(inside)) / float(max(1, mask.size))
+    if (
+        (requested_expand_px is None or int(requested_expand_px) < 0)
+        and coverage >= _LARGE_MASK_COVERAGE_THRESHOLD
+    ):
         return 0
 
     dist_outside = cv2.distanceTransform(
@@ -788,6 +822,7 @@ def resolve_inference_expand_px(
     Pushes the diffusion RePaint / ViT patch boundary at least one full 16 px
     patch outside the user's selection in render space so any latent boundary
     zipper falls outside the final compositing mask and is cleanly discarded.
+    Guards large masks (`>= 45%` coverage) on Auto and caps expansion at `48 px`.
     """
     if lock_original_alpha or mode in _NO_EXPAND_MODES:
         return 0
@@ -798,6 +833,13 @@ def resolve_inference_expand_px(
     inside = mask > 0
     outside = ~inside
     if not np.any(inside) or not np.any(outside):
+        return 0
+
+    coverage = float(np.count_nonzero(inside)) / float(max(1, mask.size))
+    if (
+        (requested_expand_px is None or int(requested_expand_px) < 0)
+        and coverage >= _LARGE_MASK_COVERAGE_THRESHOLD
+    ):
         return 0
 
     dist_outside = cv2.distanceTransform(
@@ -811,8 +853,219 @@ def resolve_inference_expand_px(
         mask.shape[1] / float(max(1, int(target_w))),
         mask.shape[0] / float(max(1, int(target_h))),
     )
-    desired = max(int(composite_expand_px) + 12, int(round(16.0 * scale)))
+    desired = min(48, max(int(composite_expand_px) + 12, int(round(16.0 * scale))))
     return int(min(desired, safe_cap))
+
+
+def detect_disjoint_mask_islands(
+    mask_alpha: ImageInput,
+    padding_ratio: float = 0.35,
+    max_render_dim: int = 2048,
+    min_component_pixels: int = 64,
+    max_combined_area_ratio: float = 0.45,
+) -> list[tuple[int, int, int, int]] | None:
+    """Detect disjoint mask islands that can each render natively without upscaling.
+
+    Returns a sorted list of `(x1, y1, x2, y2)` padded crop boxes when `>= 2` merged
+    islands cover less than `max_combined_area_ratio` of the crop and each fits within
+    `max_render_dim`; otherwise returns `None`.
+    """
+    mask = load_mask(mask_alpha)
+    h, w = mask.shape[:2]
+    full_area = float(max(1, w * h))
+    binary = (mask > 0).astype(np.uint8)
+    num_labels, _labels, stats, _centroids = cv2.connectedComponentsWithStats(
+        binary, connectivity=8
+    )
+
+    raw_boxes: list[tuple[int, int, int, int]] = []
+    min_crop_w = min(512, w)
+    min_crop_h = min(512, h)
+
+    for label in range(1, int(num_labels)):
+        area = int(stats[label, cv2.CC_STAT_AREA])
+        if area < int(min_component_pixels):
+            continue
+        lx = int(stats[label, cv2.CC_STAT_LEFT])
+        ly = int(stats[label, cv2.CC_STAT_TOP])
+        lw = int(stats[label, cv2.CC_STAT_WIDTH])
+        lh = int(stats[label, cv2.CC_STAT_HEIGHT])
+        pad_x = int(round(lw * float(padding_ratio)))
+        pad_y = int(round(lh * float(padding_ratio)))
+        x1 = max(0, lx - pad_x)
+        y1 = max(0, ly - pad_y)
+        x2 = min(w, lx + lw + pad_x)
+        y2 = min(h, ly + lh + pad_y)
+
+        if (x2 - x1) < min_crop_w:
+            cx = (x1 + x2) // 2
+            x1 = max(0, min(w - min_crop_w, cx - min_crop_w // 2))
+            x2 = x1 + min_crop_w
+        if (y2 - y1) < min_crop_h:
+            cy = (y1 + y2) // 2
+            y1 = max(0, min(h - min_crop_h, cy - min_crop_h // 2))
+            y2 = y1 + min_crop_h
+        raw_boxes.append((x1, y1, x2, y2))
+
+    if len(raw_boxes) < 2:
+        return None
+
+    # Iteratively merge overlapping or touching padded bounding boxes.
+    boxes = list(raw_boxes)
+    merged_any = True
+    while merged_any:
+        merged_any = False
+        next_boxes: list[tuple[int, int, int, int]] = []
+        used = [False] * len(boxes)
+        for i in range(len(boxes)):
+            if used[i]:
+                continue
+            ax1, ay1, ax2, ay2 = boxes[i]
+            used[i] = True
+            for j in range(i + 1, len(boxes)):
+                if used[j]:
+                    continue
+                bx1, by1, bx2, by2 = boxes[j]
+                if ax1 <= bx2 and bx1 <= ax2 and ay1 <= by2 and by1 <= ay2:
+                    ax1 = min(ax1, bx1)
+                    ay1 = min(ay1, by1)
+                    ax2 = max(ax2, bx2)
+                    ay2 = max(ay2, by2)
+                    used[j] = True
+                    merged_any = True
+            next_boxes.append((ax1, ay1, ax2, ay2))
+        boxes = next_boxes
+
+    if len(boxes) < 2:
+        return None
+
+    combined_area = sum((x2 - x1) * (y2 - y1) for x1, y1, x2, y2 in boxes)
+    if float(combined_area) >= float(max_combined_area_ratio) * full_area:
+        return None
+    if any(max(x2 - x1, y2 - y1) > int(max_render_dim) for x1, y1, x2, y2 in boxes):
+        return None
+
+    boxes.sort(key=lambda b: (b[1], b[0]))
+    return boxes
+
+
+def _axis_spans(length: int, tile_len: int, overlap: int) -> list[tuple[int, int]]:
+    """Compute evenly stepped 1D tile spans anchored cleanly at both edges."""
+    if length <= tile_len:
+        return [(0, length)]
+    stride = max(64, int(tile_len) - int(overlap))
+    spans: list[tuple[int, int]] = []
+    pos = 0
+    while pos + tile_len < length:
+        spans.append((pos, pos + tile_len))
+        pos += stride
+    last = (length - tile_len, length)
+    if not spans or spans[-1] != last:
+        spans.append(last)
+    return spans
+
+
+def compute_tile_grid(
+    width: int,
+    height: int,
+    mask_alpha: ImageInput | None = None,
+    tile_size: int = 1024,
+    overlap: int = 192,
+) -> list[tuple[int, int, int, int]]:
+    """Generate overlapping tile rectangles, skipping tiles with no mask pixels."""
+    w = max(1, int(width))
+    h = max(1, int(height))
+    ts = max(128, int(tile_size))
+    ov = max(0, min(ts // 2, int(overlap)))
+
+    xs = _axis_spans(w, ts, ov)
+    ys = _axis_spans(h, ts, ov)
+
+    mask = None
+    if mask_alpha is not None:
+        mask = load_mask(mask_alpha, target_size=(w, h))
+
+    tiles: list[tuple[int, int, int, int]] = []
+    for y1, y2 in ys:
+        for x1, x2 in xs:
+            if mask is not None and not np.any(mask[y1:y2, x1:x2] > 0):
+                continue
+            tiles.append((x1, y1, x2, y2))
+    return tiles
+
+
+def anchor_tile_lowfreq_lab(
+    tile_rgb: np.ndarray,
+    ref_rgb: np.ndarray,
+    sigma: float = 40.0,
+) -> np.ndarray:
+    """Subtract low-frequency CIE LAB drift of `tile_rgb` relative to `ref_rgb`."""
+    t_lab = cv2.cvtColor(tile_rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    r_lab = cv2.cvtColor(ref_rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    diff_low = cv2.GaussianBlur(t_lab - r_lab, (0, 0), sigmaX=float(sigma))
+    out_lab = t_lab - diff_low
+    out_lab[:, :, 0] = np.clip(out_lab[:, :, 0], 0.0, 100.0)
+    out_lab[:, :, 1] = np.clip(out_lab[:, :, 1], -127.0, 127.0)
+    out_lab[:, :, 2] = np.clip(out_lab[:, :, 2], -127.0, 127.0)
+    out_rgb = np.clip(cv2.cvtColor(out_lab, cv2.COLOR_LAB2RGB) * 255.0, 0.0, 255.0)
+    return np.round(out_rgb).astype(np.uint8)
+
+
+def _cosine_ramp_1d(length: int, fade_start: bool, fade_end: bool, overlap: int) -> np.ndarray:
+    """Build a 1D cosine-tapered blend window keeping outer canvas borders at 1.0."""
+    w = np.ones(length, dtype=np.float64)
+    n = min(max(0, int(overlap)), max(0, length // 2))
+    if n <= 0:
+        return w
+    ramp = 0.5 - 0.5 * np.cos(np.pi * (np.arange(n, dtype=np.float64) + 0.5) / float(n))
+    if fade_start:
+        w[:n] *= ramp
+    if fade_end:
+        w[-n:] *= ramp[::-1]
+    return np.clip(w, 1e-4, 1.0)
+
+
+def stitch_refined_tiles(
+    base_rgba: ImageInput,
+    tiles_and_boxes: list[tuple[tuple[int, int, int, int], ImageInput]],
+    overlap: int = 192,
+    lab_anchor_sigma: float = 40.0,
+) -> np.ndarray:
+    """Stitch refined tiles seamlessly onto `base_rgba` using LAB anchoring + cosine blending."""
+    base = load_rgba(base_rgba)
+    if not tiles_and_boxes:
+        return base.copy()
+
+    h, w = base.shape[:2]
+    acc_rgb = np.zeros((h, w, 3), dtype=np.float64)
+    acc_w = np.zeros((h, w), dtype=np.float64)
+
+    for box, tile_src in tiles_and_boxes:
+        x1, y1, x2, y2 = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
+        tw = x2 - x1
+        th = y2 - y1
+        if tw <= 0 or th <= 0:
+            continue
+        tile_rgba = exact_fit_rgba(load_rgba(tile_src), tw, th)
+        if float(lab_anchor_sigma) > 0.0:
+            tile_rgb = anchor_tile_lowfreq_lab(
+                tile_rgba[:, :, :3], base[y1:y2, x1:x2, :3], sigma=float(lab_anchor_sigma)
+            )
+        else:
+            tile_rgb = tile_rgba[:, :, :3]
+
+        wx = _cosine_ramp_1d(tw, x1 > 0, x2 < w, overlap)
+        wy = _cosine_ramp_1d(th, y1 > 0, y2 < h, overlap)
+        w2d = wy[:, None] * wx[None, :]
+        acc_rgb[y1:y2, x1:x2] += tile_rgb.astype(np.float64) * w2d[:, :, None]
+        acc_w[y1:y2, x1:x2] += w2d
+
+    out = base.copy()
+    valid = acc_w > 0.0
+    out[valid, :3] = np.clip(
+        np.round(acc_rgb[valid] / acc_w[valid, None]), 0.0, 255.0
+    ).astype(np.uint8)
+    return out
 
 
 def dilate_mask_outward(mask_alpha: ImageInput, expand_px: int) -> np.ndarray:
@@ -1075,6 +1328,21 @@ def prepare_inpaint_mask_and_init(
     return init_path, mask_path, masked_ref_path
 
 
+_NEGATIVE_BLOCK_RE = re.compile(
+    r"(?:\r?\n|\s|^)(?:负面要求|负面提示词|反向提示词|negative\s*prompts?|negative\s*requirements?)\s*[:：].*$",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def strip_negative_prompt_block(prompt: str) -> str:
+    """Strip trailing negative-prompt blocks that backfire at `cfg=1.0` Turbo sampling."""
+    raw = prompt.strip()
+    if not raw:
+        return raw
+    cleaned = _NEGATIVE_BLOCK_RE.sub("", raw).strip()
+    return cleaned if cleaned else raw
+
+
 def wrap_prompt_with_context(
     prompt: str,
     spatial_hint: str = "",
@@ -1084,12 +1352,15 @@ def wrap_prompt_with_context(
     mode: str = "generative_fill",
     has_mask_ref: bool = False,
     has_masked_hole_ref: bool = False,
+    has_scene_preserve_mask: bool = False,
     has_overview_ref: bool = False,
     extra_ref_count: int = 0,
     native_prompt_boost: bool = True,
 ) -> str:
     """Build a Qwen-Image-2.1-Turbo Work-Order prompt with `<image1>`/`<image2>` roles and RGBA framing."""
     base = prompt.strip()
+    if native_prompt_boost and base:
+        base = strip_negative_prompt_block(base)
     use_hole_ref = bool(has_masked_hole_ref or has_mask_ref)
     parts: list[str] = []
 
@@ -1186,6 +1457,47 @@ def wrap_prompt_with_context(
                     f"Edit <image1> only: inside the solid gray masked region, {base}. Keep "
                     "everything outside the gray region unchanged."
                 )
+
+        if has_overview_ref:
+            hint_clause = f" (target region is {spatial_hint})" if spatial_hint else ""
+            parts.append(
+                "Use <image2> strictly to understand overall scene lighting, palette, and "
+                f"environment context{hint_clause}; do not copy unrelated people or foreground "
+                "subjects from <image2>."
+            )
+
+        if extra_ref_count > 0:
+            first_idx = 3 if has_overview_ref else 2
+            if extra_ref_count == 1:
+                parts.append(
+                    f"Incorporate visual details from <image{first_idx}> naturally inside the "
+                    "edited region."
+                )
+            else:
+                last_idx = first_idx + extra_ref_count - 1
+                parts.append(
+                    f"Incorporate visual details from <image{first_idx}> through "
+                    f"<image{last_idx}> naturally inside the edited region."
+                )
+    elif has_scene_preserve_mask:
+        if native_prompt_boost:
+            parts.append(
+                f"Edit <image1>: modify only the masked regions as requested while preserving "
+                "the original scene geometry, perspective, ambient lighting, color grading, and "
+                f"all unmasked regions completely identical. {base}"
+                if base
+                else "Edit <image1>: cleanly reconstruct the masked regions while preserving "
+                "the original scene geometry, perspective, lighting, and all unmasked regions "
+                "completely identical."
+            )
+        else:
+            parts.append(
+                f"Edit <image1>: modify only the masked regions while keeping all unmasked "
+                f"regions unchanged. {base}"
+                if base
+                else "Edit <image1>: modify only the masked regions while keeping all unmasked "
+                "regions unchanged."
+            )
 
         if has_overview_ref:
             hint_clause = f" (target region is {spatial_hint})" if spatial_hint else ""

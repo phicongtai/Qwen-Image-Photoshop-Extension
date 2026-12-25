@@ -20,8 +20,11 @@ from backend.app.image_pipeline import (
     calibrate_delta_lab,
     composite_zero_bleed,
     compute_inward_feather_mask,
+    compute_mask_coverage,
     compute_outward_transition_mask,
     compute_spatial_hint,
+    compute_tile_grid,
+    detect_disjoint_mask_islands,
     dilate_mask_outward,
     dilate_rgb_into_transparent,
     exact_fit_rgba,
@@ -32,7 +35,10 @@ from backend.app.image_pipeline import (
     prepare_global_overview,
     prepare_inpaint_mask_and_init,
     resolve_inference_expand_px,
+    resolve_mask_context_mode,
     resolve_mask_expand_px,
+    stitch_refined_tiles,
+    strip_negative_prompt_block,
     wrap_prompt_with_context,
 )
 
@@ -755,3 +761,122 @@ def test_diagonal_railing_zero_error_invariance_and_multiband_seam() -> None:
     mad_int = 1.4826 * float(np.median(np.abs(hp_m[gmask == 255] - np.median(hp_m[gmask == 255]))))
     ratio = mad_int / max(1e-5, mad_ext)
     assert 0.80 <= ratio <= 1.20
+
+
+def test_large_mask_guards_and_context_mode_resolution() -> None:
+    """Verify >=45% coverage auto-guards expansion, 48px cap, and context-mode selection."""
+    # Large mask covering 64% of crop (80x80 inside 100x100).
+    large = np.zeros((100, 100), dtype=np.uint8)
+    large[10:90, 10:90] = 255
+    assert 0.63 <= compute_mask_coverage(large) <= 0.65
+    assert resolve_mask_expand_px(large, None, mode="generative_fill") == 0
+    assert resolve_mask_expand_px(large, -1, mode="generative_fill") == 0
+    assert resolve_inference_expand_px(large, 0, 50, 50, mode="generative_fill") == 0
+    assert resolve_inference_expand_px(large, 0, 50, 50, mode="generative_fill", requested_expand_px=-1) == 0
+
+    # Context mode resolution: auto large + non-remove prompt -> preserve_scene.
+    assert resolve_mask_context_mode("auto", 0.60, "clean up background architecture") == "preserve_scene"
+    assert resolve_mask_context_mode("auto", 0.60, "") == "gray_hole"
+    assert resolve_mask_context_mode("auto", 0.60, "remove") == "gray_hole"
+    assert resolve_mask_context_mode("auto", 0.25, "replace sky") == "gray_hole"
+    assert resolve_mask_context_mode("preserve_scene", 0.10, "remove") == "preserve_scene"
+    assert resolve_mask_context_mode("gray_hole", 0.80, "clean up background") == "gray_hole"
+
+    # Small mask on huge document caps inference expansion at <= 48 px.
+    huge = np.zeros((1000, 1000), dtype=np.uint8)
+    huge[450:550, 450:550] = 255  # 1% coverage, huge margin, huge downscale factor (10x).
+    inf_cap = resolve_inference_expand_px(huge, 4, 100, 100, mode="generative_fill")
+    assert inf_cap == 48
+
+
+def test_strip_negative_prompt_block_and_scene_preserving_wrap() -> None:
+    """Verify negative clauses are stripped at cfg=1.0 and scene-preserving wrapper avoids gray-hole text."""
+    zh = "Clean the indoor venue background thoroughly.\n负面要求：不要改变人物，不要保留灯架。"
+    assert strip_negative_prompt_block(zh) == "Clean the indoor venue background thoroughly."
+
+    en = "Keep architecture crisp and clean. Negative prompt: blurry, distorted wall, extra people"
+    assert strip_negative_prompt_block(en) == "Keep architecture crisp and clean."
+
+    only_neg = "Negative prompt: blurry, bad hands"
+    assert strip_negative_prompt_block(only_neg) == only_neg
+
+    wrapped = wrap_prompt_with_context(
+        prompt=zh,
+        spatial_hint="center [x: 10%-90%, y: 10%-90%]",
+        mode="generative_fill",
+        has_scene_preserve_mask=True,
+        has_overview_ref=True,
+        native_prompt_boost=True,
+    )
+    assert "Edit <image1>:" in wrapped
+    assert "solid gray" not in wrapped.lower()
+    assert "负面要求" not in wrapped
+    assert "不要保留灯架" not in wrapped
+    assert "<image2>" in wrapped
+
+    wrapped_raw = wrap_prompt_with_context(
+        prompt=en,
+        mode="generative_fill",
+        has_scene_preserve_mask=True,
+        native_prompt_boost=False,
+    )
+    assert "Negative prompt" in wrapped_raw
+    assert "solid gray" not in wrapped_raw.lower()
+
+
+def test_detect_disjoint_mask_islands() -> None:
+    """Verify disjoint islands decompose while contiguous or overlapping masks return None."""
+    mask_two = np.zeros((3000, 3000), dtype=np.uint8)
+    mask_two[150:400, 150:400] = 255
+    mask_two[2400:2650, 2400:2650] = 255
+    islands = detect_disjoint_mask_islands(mask_two, padding_ratio=0.35, max_render_dim=2048)
+    assert islands is not None
+    assert len(islands) == 2
+    assert islands[0][1] < islands[1][1]
+    for x1, y1, x2, y2 in islands:
+        assert max(x2 - x1, y2 - y1) <= 2048
+
+    # Single contiguous huge mask must return None.
+    mask_one = np.zeros((3000, 3000), dtype=np.uint8)
+    mask_one[200:2800, 200:2800] = 255
+    assert detect_disjoint_mask_islands(mask_one, padding_ratio=0.35, max_render_dim=2048) is None
+
+    # Close islands whose padded boxes overlap merge into 1 -> returns None.
+    mask_close = np.zeros((2000, 2000), dtype=np.uint8)
+    mask_close[500:700, 500:700] = 255
+    mask_close[500:700, 720:920] = 255
+    assert detect_disjoint_mask_islands(mask_close, padding_ratio=0.35, max_render_dim=2048) is None
+
+
+def test_compute_tile_grid_and_stitch_refined_tiles_seamless() -> None:
+    """Verify tile masking skips empty tiles and LAB-anchored cosine stitching eliminates seams."""
+    mask = np.zeros((2200, 2200), dtype=np.uint8)
+    mask[100:400, 100:400] = 255
+    tiles_sparse = compute_tile_grid(2200, 2200, mask_alpha=mask, tile_size=1024, overlap=192)
+    assert len(tiles_sparse) == 1
+    assert tiles_sparse[0] == (0, 0, 1024, 1024)
+
+    tiles_full = compute_tile_grid(2200, 2200, mask_alpha=None, tile_size=1024, overlap=192)
+    assert len(tiles_full) >= 4
+
+    # Synthetic base RGBA with custom alpha to verify alpha preservation.
+    base = np.full((640, 1024, 4), [110, 118, 126, 200], dtype=np.uint8)
+    t0_box = (0, 0, 640, 640)
+    t1_box = (384, 0, 1024, 640)  # 256 px overlap [384..640]
+    t0 = np.full((640, 640, 4), [110, 118, 126, 255], dtype=np.uint8)
+    # Inject a strong +12 L exposure shift into Tile 1.
+    lab1 = cv2.cvtColor(np.full((640, 640, 3), [110, 118, 126], dtype=np.uint8).astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    lab1[:, :, 0] = np.clip(lab1[:, :, 0] + 12.0, 0.0, 100.0)
+    rgb1 = np.round(np.clip(cv2.cvtColor(lab1, cv2.COLOR_LAB2RGB) * 255.0, 0.0, 255.0)).astype(np.uint8)
+    t1 = np.dstack([rgb1, np.full((640, 640), 255, dtype=np.uint8)])
+
+    stitched = stitch_refined_tiles(base, [(t0_box, t0), (t1_box, t1)], overlap=192, lab_anchor_sigma=40.0)
+    assert stitched.shape == base.shape
+    assert np.all(stitched[:, :, 3] == 200)
+
+    lab_out = cv2.cvtColor(stitched[:, :, :3].astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    left_l = float(lab_out[:, 380:384, 0].mean())
+    right_l = float(lab_out[:, 640:644, 0].mean())
+    assert abs(left_l - right_l) < 1.5
+    max_col_step = float(np.abs(np.diff(lab_out[:, 360:660, 0].mean(axis=0))).max())
+    assert max_col_step < 0.8

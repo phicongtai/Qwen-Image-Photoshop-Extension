@@ -13,7 +13,7 @@
     };
     var QUICK_PROMPTS = {
         remove: "",
-        clean_bg: "clean uncluttered background seamlessly matching the surrounding scene",
+        clean_bg: "remove all background clutter, studio lighting stands, cables, props, and bystanders; cleanly reconstruct the authentic surrounding architecture and depth with original lighting, perspective, and natural photographic texture",
         soft_bokeh: "soft out-of-focus bokeh background matching ambient lighting",
         fix_light: "balanced natural lighting matching the surrounding environment, smooth shadows",
         magic_glow: "soft subtle glowing light particles blending naturally with the scene"
@@ -82,6 +82,7 @@
         lastDraftWasAsset: false,
         lastDraftPreserveRgba: false,
         draftCandidates: [],
+        lastDraftPlan: null,
         contextBeforePath: "",
         contextMaskRect: null,
         selectedDraftIndex: -1,
@@ -705,6 +706,7 @@
             hardware_profile: el("hardwareProfileSelect").value || "auto",
             vram_safety_cap: isVramSafetyCapEnabled(),
             padding_ratio: padPct / 100.0,
+            draft_tier: el("draftTierSelect") ? (el("draftTierSelect").value || "auto") : "auto",
             draft_steps: parseInt(el("draftStepsInput").value, 10) || 8,
             final_steps: parseInt(el("finalStepsInput").value, 10) || 8
         };
@@ -1025,6 +1027,9 @@
             featherPx: featherPx,
             maskExpandPx: maskExpandPx,
             smoothEdge: el("smoothEdgeToggle") ? !!el("smoothEdgeToggle").checked : true,
+            maskContextMode: el("maskContextSelect") ? (el("maskContextSelect").value || "auto") : "auto",
+            draftTier: el("draftTierSelect") ? (el("draftTierSelect").value || "auto") : "auto",
+            tiledRefine: el("tiledRefineToggle") ? !!el("tiledRefineToggle").checked : false,
             edgeBlend: el("edgeBlendSelect").value || "delta_lab",
             grainMatch: !!el("grainMatchToggle").checked,
             lockOriginalAlpha: !!el("lockAlphaToggle").checked,
@@ -1254,6 +1259,16 @@
         var startPos = 0;
         var i;
         var cropBefore = (state.lastExport && state.lastExport.localCropPath) ? state.lastExport.localCropPath : "";
+        var scaleBadge = "";
+        if (state.lastDraftPlan && state.lastDraftPlan.crop_w && state.lastDraftPlan.draft_w) {
+            var p = state.lastDraftPlan;
+            var previewScale = Math.max(p.crop_w / p.draft_w, p.crop_h / p.draft_h);
+            if (previewScale >= 1.8) {
+                scaleBadge = "Draft " + String(p.draft_w) + "x" + String(p.draft_h) +
+                    " (" + previewScale.toFixed(1) + "x preview \u2014 Final " +
+                    String(p.final_w) + "x" + String(p.final_h) + ")";
+            }
+        }
         for (i = 0; i < state.draftCandidates.length; i++) {
             var c = state.draftCandidates[i];
             var cropP = c.preview_path || c.image_path || c.path || c.url || "";
@@ -1273,6 +1288,7 @@
                 beforePath: state.contextBeforePath || "",
                 cropBeforePath: cropBefore,
                 maskRect: state.contextMaskRect || null,
+                scaleBadge: scaleBadge,
                 draftIndex: i,
                 seed: c.seed
             });
@@ -1406,6 +1422,7 @@
                 vram_safety_cap: isVramSafetyCapEnabled(),
                 draft_steps: assetAdv.draftSteps,
                 final_steps: assetAdv.finalSteps,
+                draft_tier: assetAdv.draftTier,
                 native_prompt_boost: assetAdv.nativePromptBoost,
                 seed: assetAdv.seedLocked ? assetAdv.seed : -1
             };
@@ -1431,6 +1448,7 @@
                 setProgressStage("Decode", 100, "3 asset drafts ready");
                 state.contextBeforePath = "";
                 state.contextMaskRect = null;
+                state.lastDraftPlan = res.plan || null;
                 var assetSessionId = res.session_id || assetJobId;
                 state.activeGroupName = "[Qwen Asset] " + assetShort + " [" + String(assetSessionId).slice(0, 4) + "]";
                 state.variationCount = 0;
@@ -1516,6 +1534,8 @@
                     draft_steps: adv.draftSteps,
                     final_steps: adv.finalSteps,
                     native_prompt_boost: adv.nativePromptBoost,
+                    mask_context_mode: adv.maskContextMode,
+                    draft_tier: adv.draftTier,
                     mask_expand_px: adv.maskExpandPx,
                     smooth_edge: adv.smoothEdge,
                     padding_ratio: adv.paddingRatio,
@@ -1549,8 +1569,11 @@
                     state.variationIndex = 0;
                     updateVariationsUi();
                     if (res.plan) {
+                        state.lastDraftPlan = res.plan;
                         var b = expRes.selectionBounds || expRes.bbox;
                         renderResolutionPlanText(res.plan, b[2] - b[0], b[3] - b[1]);
+                    } else {
+                        state.lastDraftPlan = null;
                     }
                     var candidates = res.candidates || res.drafts || [];
                     showDraftCandidates(sessionId, candidates);
@@ -1591,6 +1614,8 @@
             feather_px: adv.featherPx,
             mask_expand_px: adv.maskExpandPx,
             smooth_edge: adv.smoothEdge,
+            mask_context_mode: adv.maskContextMode,
+            tiled_refine: adv.tiledRefine,
             grain_match: adv.grainMatch,
             final_steps: adv.finalSteps,
             native_prompt_boost: adv.nativePromptBoost,
@@ -1803,6 +1828,9 @@
         el("advancedToggleBtn").onclick = toggleAdvancedDrawer;
         el("hardwareProfileSelect").onchange = requestPlanPreview;
         el("contextPaddingInput").onchange = requestPlanPreview;
+        if (el("draftTierSelect")) {
+            el("draftTierSelect").onchange = requestPlanPreview;
+        }
         el("vramSafetyCapToggle").onchange = function () {
             if (state.statusData) {
                 updateStatusHeader(state.statusData);

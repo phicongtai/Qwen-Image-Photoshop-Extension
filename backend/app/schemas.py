@@ -23,6 +23,10 @@ ResolutionZone = Literal[
     "zone3_cap_and_upscale",
 ]
 
+MaskContextMode = Literal["auto", "preserve_scene", "gray_hole"]
+
+DraftTierOption = Literal["auto", "0.5K", "1K"]
+
 
 class BBox(BaseModel):
     """Integer canvas bounding box `[x1, y1, x2, y2]` with exclusive bottom-right."""
@@ -130,6 +134,7 @@ class PlanRequest(BaseModel):
     )
     final_steps: int | None = Field(default=None, ge=1, le=100)
     draft_steps: int | None = Field(default=None, ge=1, le=50)
+    draft_tier: DraftTierOption = "auto"
     preserve_rgba: bool | None = None
 
 
@@ -191,6 +196,8 @@ class DraftRequest(BaseModel):
     draft_steps: int | None = Field(default=None, ge=1, le=50)
     final_steps: int | None = Field(default=None, ge=1, le=100)
     native_prompt_boost: bool = True
+    mask_context_mode: MaskContextMode = "auto"
+    draft_tier: DraftTierOption = "auto"
     mask_expand_px: int | None = Field(default=None, ge=-1, le=64)
     smooth_edge: bool = True
     width: int | None = Field(default=None, gt=0)
@@ -227,6 +234,7 @@ class DraftResponse(BaseModel):
     plan: dict[str, Any]
     spatial_hint: str
     preserve_rgba: bool
+    mask_context_mode: Literal["preserve_scene", "gray_hole"] | None = None
     mask_expand_px: int = 0
     smooth_edge: bool = True
     anchor_bbox: list[int] | None = None
@@ -264,6 +272,9 @@ class FinalRequest(BaseModel):
     prompt_override: str | None = None
     preserve_rgba_override: bool | None = None
     native_prompt_boost: bool | None = None
+    mask_context_mode: MaskContextMode | None = None
+    tiled_refine: bool = False
+    tiled_refine_strength: float = Field(default=0.35, ge=0.1, le=0.65)
 
     @property
     def effective_edge_blend(self) -> bool:
@@ -290,6 +301,8 @@ class FinalResponse(BaseModel):
     height: int = Field(gt=0)
     anchor_bbox: list[int] | None = None
     upscaled: bool = False
+    tiled_refined: bool = False
+    islands_processed: int = 1
     preserve_rgba: bool = False
     mask_expand_px: int = 0
     smooth_edge: bool = True

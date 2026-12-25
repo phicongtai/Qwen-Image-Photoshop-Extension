@@ -613,3 +613,179 @@ def test_draft_and_final_propagate_auto_mask_expand_px(tmp_path: Path) -> None:
         )
         assert r_locked.status_code == 200
         assert r_locked.json()["mask_expand_px"] == 0
+
+
+def test_large_mask_scene_preserving_and_draft_tier_1k(tmp_path: Path) -> None:
+    """Large mask (>=45%) with edit prompt switches to Scene-Preserving init ref and supports 1K draft."""
+    settings = _make_settings(tmp_path)
+    runner = MockSDRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+
+    crop_arr = np.full((600, 600, 4), [95, 110, 125, 255], dtype=np.uint8)
+    mask_arr = np.zeros((600, 600), dtype=np.uint8)
+    mask_arr[60:540, 60:540] = 255  # 64% coverage (>= 45%)
+    crop_path = tmp_path / "large_crop.png"
+    mask_path = tmp_path / "large_mask.png"
+    Image.fromarray(crop_arr, mode="RGBA").save(crop_path)
+    Image.fromarray(mask_arr, mode="L").save(mask_path)
+
+    with TestClient(app) as client:
+        r_plan = client.post(
+            "/plan",
+            json={
+                "mode": "generative_fill",
+                "doc_w": 2400,
+                "doc_h": 2400,
+                "mask_w": 1800,
+                "mask_h": 1800,
+                "draft_tier": "1K",
+            },
+        )
+        assert r_plan.status_code == 200
+        assert max(r_plan.json()["plan"]["draft_w"], r_plan.json()["plan"]["draft_h"]) >= 1024
+
+        r_draft = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_fill",
+                "prompt": "clean up venue clutter while keeping original lighting",
+                "doc_w": 2400,
+                "doc_h": 2400,
+                "bbox": [300, 300, 2100, 2100],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "num_candidates": 1,
+                "mask_context_mode": "auto",
+                "draft_tier": "1K",
+            },
+        )
+        assert r_draft.status_code == 200
+        draft = r_draft.json()
+        assert draft["mask_context_mode"] == "preserve_scene"
+        assert draft["mask_expand_px"] == 0
+        assert max(draft["candidates"][0]["width"], draft["candidates"][0]["height"]) >= 1024
+        gen_req = runner.generation_calls[0]
+        assert Path(gen_req.ref_images[0]).name.endswith("_init.png")
+        assert "solid gray" not in gen_req.prompt.lower()
+
+
+def test_zone3_disjoint_multi_island_renders_native_without_upscale(tmp_path: Path) -> None:
+    """Disjoint Zone 3 mask islands render independently at native 1:1 with zero upscale."""
+    settings = _make_settings(tmp_path)
+    runner = MockSDRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+
+    w, h = 2800, 2800
+    crop_arr = np.full((h, w, 4), [70, 80, 95, 255], dtype=np.uint8)
+    mask_arr = np.zeros((h, w), dtype=np.uint8)
+    mask_arr[120:360, 120:360] = 255
+    mask_arr[2300:2540, 2300:2540] = 255
+    crop_path = tmp_path / "islands_crop.png"
+    mask_path = tmp_path / "islands_mask.png"
+    Image.fromarray(crop_arr, mode="RGBA").save(crop_path)
+    Image.fromarray(mask_arr, mode="L").save(mask_path)
+
+    with TestClient(app) as client:
+        r_draft = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_fill",
+                "prompt": "clean corner clutter",
+                "doc_w": w,
+                "doc_h": h,
+                "bbox": [0, 0, w, h],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "num_candidates": 1,
+                "base_padding_ratio": 0.0,
+            },
+        )
+        assert r_draft.status_code == 200
+        draft = r_draft.json()
+        assert draft["plan"]["needs_upscale"] is True
+
+        runner.generation_calls.clear()
+        runner.upscale_calls.clear()
+        r_final = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "edge_blend": False,
+                "mask_expand_px": 0,
+            },
+        )
+        assert r_final.status_code == 200
+        final = r_final.json()
+        assert final["islands_processed"] == 2
+        assert final["upscaled"] is False
+        assert final["tiled_refined"] is False
+        assert len(runner.generation_calls) == 2
+        assert len(runner.upscale_calls) == 0
+
+        out_arr = np.array(Image.open(final["output_path"]).convert("RGBA"))
+        assert out_arr.shape == (h, w, 4)
+        # Pixels between disjoint islands must remain strictly transparent.
+        assert int(out_arr[1400, 1400, 3]) == 0
+        assert int(out_arr[240, 240, 3]) == 255
+        assert int(out_arr[2420, 2420, 3]) == 255
+
+
+def test_zone3_contiguous_tiled_refine_runs_pass2_and_stitches(tmp_path: Path) -> None:
+    """Contiguous Zone 3 mask with tiled_refine=True runs Pass 1 -> Upscale -> Pass 2 tiled refine."""
+    settings = _make_settings(tmp_path)
+    runner = MockSDRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+
+    w, h = 3000, 3000
+    crop_arr = np.full((h, w, 4), [80, 90, 100, 255], dtype=np.uint8)
+    mask_arr = np.zeros((h, w), dtype=np.uint8)
+    mask_arr[200:2800, 200:2800] = 255  # Single contiguous Zone 3 large mask (> 2K)
+    crop_path = tmp_path / "z3_crop.png"
+    mask_path = tmp_path / "z3_mask.png"
+    Image.fromarray(crop_arr, mode="RGBA").save(crop_path)
+    Image.fromarray(mask_arr, mode="L").save(mask_path)
+
+    with TestClient(app) as client:
+        r_draft = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_fill",
+                "prompt": "clean hall architecture",
+                "doc_w": w,
+                "doc_h": h,
+                "bbox": [0, 0, w, h],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "num_candidates": 1,
+                "base_padding_ratio": 0.0,
+            },
+        )
+        assert r_draft.status_code == 200
+        draft = r_draft.json()
+        assert draft["plan"]["needs_upscale"] is True
+
+        runner.generation_calls.clear()
+        runner.upscale_calls.clear()
+        r_final = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "tiled_refine": True,
+                "tiled_refine_strength": 0.35,
+                "edge_blend": False,
+                "mask_expand_px": 0,
+            },
+        )
+        assert r_final.status_code == 200
+        final = r_final.json()
+        assert final["upscaled"] is True
+        assert final["tiled_refined"] is True
+        assert final["islands_processed"] == 1
+        assert final["width"] == w and final["height"] == h
+        assert len(runner.upscale_calls) == 1
+        # 1 Pass-1 call + >= 4 Pass-2 tile calls with strength == 0.35.
+        assert len(runner.generation_calls) >= 5
+        tile_calls = runner.generation_calls[1:]
+        assert all(req.strength == 0.35 and req.mask_image is None for req in tile_calls)

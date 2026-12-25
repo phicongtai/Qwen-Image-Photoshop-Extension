@@ -282,15 +282,19 @@
         if (!hasContext && state.viewMode === "context") {
             state.viewMode = "crop";
         }
+        var modeLabel = (state.viewMode === "context") ? "Wide Context" : "Mask Crop";
+        if (item.scaleBadge) {
+            modeLabel += " \u2022 " + String(item.scaleBadge);
+        }
         el("viewContextBtn").disabled = !hasContext;
         if (state.viewMode === "context") {
             addClass(el("viewContextBtn"), "active");
             removeClass(el("viewCropBtn"), "active");
-            setText("previewModeTag", "Wide Context");
+            setText("previewModeTag", modeLabel);
         } else {
             removeClass(el("viewContextBtn"), "active");
             addClass(el("viewCropBtn"), "active");
-            setText("previewModeTag", "Mask Crop");
+            setText("previewModeTag", modeLabel);
         }
 
         var hasBefore = !!((state.viewMode === "context" && item.beforePath) || (state.viewMode === "crop" && item.cropBeforePath));

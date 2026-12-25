@@ -335,9 +335,33 @@
         </div>
 
         <div class="form-row">
+          <label for="maskContextSelect" class="form-label">Mask Context</label>
+          <select id="maskContextSelect" class="ps-select">
+            <option value="auto" selected="selected">Auto (Smart)</option>
+            <option value="preserve_scene">Preserve Scene (Large Mask)</option>
+            <option value="gray_hole">Gray Hole (Object Remove)</option>
+          </select>
+        </div>
+
+        <div class="form-row">
+          <label for="draftTierSelect" class="form-label">Draft Quality</label>
+          <select id="draftTierSelect" class="ps-select">
+            <option value="auto" selected="selected">0.5K Fast (Default)</option>
+            <option value="1K">1K Sharp (Large Masks)</option>
+          </select>
+        </div>
+
+        <div class="form-row">
           <label class="toggle-inline" title="ON: tight smooth transition around mask edge (recommended). OFF: crisp 1px edge strictly on original mask to avoid any softening.">
             <input type="checkbox" id="smoothEdgeToggle" checked="checked" />
             <span>Smooth Edge Transition</span>
+          </label>
+        </div>
+
+        <div class="form-row">
+          <label class="toggle-inline" title="Optional Pass 2 tiled diffusion sharpening with seamless LAB + cosine stitching when Zone 3 masks exceed 2K.">
+            <input type="checkbox" id="tiledRefineToggle" />
+            <span>Hi-Res Tiled Refine (&gt;2K)</span>
           </label>
         </div>
 

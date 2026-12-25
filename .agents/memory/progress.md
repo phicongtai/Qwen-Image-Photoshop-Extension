@@ -37,6 +37,7 @@
 - [x] Added adaptive outward mask expansion (`-1` = Auto `clamp(round(0.025*min(w,h)), 8, 24)` px, capped to retain >= 12 px exterior margin; `0` = exact) with elliptical dilation, C1 smoothstep outward transition halo, `eff_mask`-aware Delta-LAB/grain calibration, CEP `Mask Expand px` control, and non-destructive Photoshop Group Mask sync (**PR #25**, `DEC-026`).
 - [x] Eliminated diagonal-edge seam notch and noise cliff via zero-bias Hermite/same-pixel-halo Delta-LAB calibration, edge-aware Burt & Adelson multi-band Laplacian pyramid blending, and quadrature MAD-matched spatially correlated L+chroma grain (also enabled in wide-context draft previews) (**PR #26**, `DEC-027`).
 - [x] Eliminated blotchy horizontal boundary smear by decoupling wide zipper-guard inference expansion (`resolve_inference_expand_px` + `soft_ref_edge_sigma=1.5`) from tight crisp compositing (removed wide 5-level pyramid blur from default path, tightened Auto expand to `2..6 px`), and added **`Smooth Edge Transition`** ON/OFF toggle in CEP Advanced Settings (**PR #27**, `DEC-028`).
+- [x] Implemented 5-pillar general large-mask architecture (**PR #28**, `DEC-029`): Scene-Preserving conditioning (`>= 45%` coverage), topology-aware expansion guard + `48 px` cap, automatic disjoint multi-island native 1:1 decomposition, adaptive `0.5K`/`1K` Draft tier + opt-in Pass 2 Hi-Res Tiled Refine with Low-Freq LAB anchoring + 2D Cosine stitching, and `cfg=1.0` negative-prompt stripping.
 
 ## Next Steps
 

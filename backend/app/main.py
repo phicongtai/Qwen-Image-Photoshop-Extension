@@ -18,6 +18,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+import numpy as np
 from pydantic import ValidationError
 
 from .config import AppSettings, get_settings
@@ -26,7 +27,10 @@ from .image_pipeline import (
     alpha_safe_upscale,
     build_draft_context_preview,
     composite_zero_bleed,
+    compute_mask_coverage,
     compute_spatial_hint,
+    compute_tile_grid,
+    detect_disjoint_mask_islands,
     exact_fit_rgba,
     has_transparency,
     load_mask,
@@ -34,8 +38,11 @@ from .image_pipeline import (
     prepare_global_overview,
     prepare_inpaint_mask_and_init,
     resolve_inference_expand_px,
+    resolve_mask_context_mode,
     resolve_mask_expand_px,
     save_rgba,
+    stitch_refined_tiles,
+    strip_negative_prompt_block,
     wrap_prompt_with_context,
 )
 from .ipc_watcher import FileIPCWatcher
@@ -442,6 +449,7 @@ class BackendService:
             final_steps=req.final_steps or preset.steps,
             draft_steps=req.draft_steps or preset.draft_steps,
             vram_safety_cap=vram_cap,
+            draft_tier=req.draft_tier,
         )
         spatial_hint = (
             compute_spatial_hint(req.bbox, req.doc_w, req.doc_h) if req.bbox else ""
@@ -476,6 +484,8 @@ class BackendService:
 
             is_asset_mode = req.mode == "create_asset"
             effective_mask_expand_px = 0
+            effective_context_mode: str | None = None
+            has_scene_preserve_mask = False
             if is_asset_mode:
                 asset_w = req.width or req.doc_w
                 asset_h = req.height or req.doc_h
@@ -491,6 +501,7 @@ class BackendService:
                     final_steps=req.final_steps or preset.steps,
                     draft_steps=req.draft_steps or preset.draft_steps,
                     vram_safety_cap=self._effective_vram_safety_cap(req.vram_safety_cap),
+                    draft_tier=req.draft_tier,
                 )
                 spatial_hint = ""
                 effective_preserve_rgba = bool(
@@ -547,6 +558,7 @@ class BackendService:
                     final_steps=req.final_steps or preset.steps,
                     draft_steps=req.draft_steps or preset.draft_steps,
                     vram_safety_cap=self._effective_vram_safety_cap(req.vram_safety_cap),
+                    draft_tier=req.draft_tier,
                 )
 
                 spatial_hint = (
@@ -624,6 +636,10 @@ class BackendService:
                             lock_original_alpha=False,
                             requested_expand_px=req.mask_expand_px,
                         )
+                    mask_coverage = compute_mask_coverage(resolved_mask)
+                    effective_context_mode = resolve_mask_context_mode(
+                        req.mask_context_mode, mask_coverage, req.prompt
+                    )
                     draft_init_path, draft_mask_path, draft_masked_ref_path = (
                         prepare_inpaint_mask_and_init(
                             local_crop_path=resolved_crop,
@@ -636,12 +652,18 @@ class BackendService:
                             soft_ref_edge_sigma=1.5 if infer_expand_px > 0 else 0.0,
                         )
                     )
-                    draft_ref_images.append(draft_masked_ref_path)
+                    if effective_context_mode == "preserve_scene":
+                        draft_ref_images.append(draft_init_path)
+                        has_masked_hole_ref = False
+                        has_scene_preserve_mask = True
+                    else:
+                        draft_ref_images.append(draft_masked_ref_path)
+                        has_masked_hole_ref = True
+                        has_scene_preserve_mask = False
                     if overview_clean is not None:
                         draft_ref_images.append(overview_clean)
                     draft_ref_images.extend(extra_refs)
                     draft_strength = 1.0
-                    has_masked_hole_ref = True
                 else:
                     if resolved_crop is not None and resolved_crop.is_file():
                         draft_ref_images.append(resolved_crop)
@@ -657,6 +679,7 @@ class BackendService:
                 rgba_suffix=preset.rgba_suffix,
                 mode=req.mode,
                 has_masked_hole_ref=has_masked_hole_ref,
+                has_scene_preserve_mask=has_scene_preserve_mask,
                 has_overview_ref=bool(overview_clean is not None),
                 extra_ref_count=len(extra_refs),
                 native_prompt_boost=bool(req.native_prompt_boost),
@@ -853,7 +876,10 @@ class BackendService:
                 "extra_ref_images": [str(p) for p in extra_refs],
                 "has_overview_ref": bool(overview_clean is not None),
                 "has_masked_hole_ref": has_masked_hole_ref,
+                "has_scene_preserve_mask": has_scene_preserve_mask,
                 "has_mask_ref": has_masked_hole_ref,
+                "mask_context_mode": effective_context_mode,
+                "requested_mask_context_mode": req.mask_context_mode,
                 "model_preset_id": preset.id,
                 "upscaler_preset_id": req.upscaler_preset_id
                 or self.settings.default_upscaler_preset,
@@ -882,6 +908,7 @@ class BackendService:
                 plan=res_plan.model_dump(),
                 spatial_hint=spatial_hint,
                 preserve_rgba=effective_preserve_rgba,
+                mask_context_mode=effective_context_mode,
                 mask_expand_px=effective_mask_expand_px,
                 smooth_edge=bool(req.smooth_edge),
                 anchor_bbox=anchor_bbox,
@@ -1063,10 +1090,29 @@ class BackendService:
             final_init_path: Path | None = None
             final_mask_path: Path | None = None
             strength: float | None = None
+            prompt_for_ctx = (
+                req.prompt_override
+                if req.prompt_override is not None
+                else str(session_data.get("prompt", ""))
+            )
+            req_ctx_mode = (
+                req.mask_context_mode
+                or session_data.get("requested_mask_context_mode")
+                or "auto"
+            )
+            effective_context_mode: str | None = None
+            has_scene_preserve_mask = False
+            use_hole_ref = False
 
             if is_asset_mode:
                 final_ref_images.extend(extra_ref_images)
             elif has_masked_hole_ref and local_crop_path is not None and local_mask_path is not None:
+                mask_coverage = compute_mask_coverage(local_mask_path)
+                effective_context_mode = resolve_mask_context_mode(
+                    req_ctx_mode, mask_coverage, prompt_for_ctx
+                )
+                has_scene_preserve_mask = effective_context_mode == "preserve_scene"
+                use_hole_ref = not has_scene_preserve_mask
                 final_init_path, final_mask_path, final_masked_ref_path = (
                     prepare_inpaint_mask_and_init(
                         local_crop_path=local_crop_path,
@@ -1079,7 +1125,10 @@ class BackendService:
                         soft_ref_edge_sigma=1.5 if infer_expand_px > 0 else 0.0,
                     )
                 )
-                final_ref_images.append(final_masked_ref_path)
+                if has_scene_preserve_mask:
+                    final_ref_images.append(final_init_path)
+                else:
+                    final_ref_images.append(final_masked_ref_path)
                 if use_overview_ref and overview_path is not None:
                     final_ref_images.append(overview_path)
                 final_ref_images.extend(extra_ref_images)
@@ -1106,15 +1155,21 @@ class BackendService:
                 if req.native_prompt_boost is not None
                 else bool(session_data.get("native_prompt_boost", True))
             )
-            if req.prompt_override is not None:
+            ctx_mode_changed = (
+                req.mask_context_mode is not None
+                and effective_context_mode is not None
+                and effective_context_mode != session_data.get("mask_context_mode")
+            )
+            if req.prompt_override is not None or ctx_mode_changed:
                 wrapped_prompt = wrap_prompt_with_context(
-                    prompt=req.prompt_override,
+                    prompt=prompt_for_ctx,
                     spatial_hint=spatial_hint,
                     preserve_rgba=preserve_rgba,
                     rgba_prefix=preset.rgba_prefix,
                     rgba_suffix=preset.rgba_suffix,
                     mode=mode,
-                    has_masked_hole_ref=has_masked_hole_ref,
+                    has_masked_hole_ref=use_hole_ref,
+                    has_scene_preserve_mask=has_scene_preserve_mask,
                     has_overview_ref=use_overview_ref,
                     extra_ref_count=len(extra_ref_images),
                     native_prompt_boost=effective_native_boost,
@@ -1123,122 +1178,360 @@ class BackendService:
                 wrapped_prompt = str(session_data.get("wrapped_prompt") or session_data.get("prompt", ""))
 
             final_steps = req.final_steps or res_plan.final_steps
-            raw_out = final_dir / f"raw_seed_{req.seed}.png"
-            gen_req = GenerationRequest(
-                prompt=wrapped_prompt,
-                width=res_plan.final_w,
-                height=res_plan.final_h,
-                steps=final_steps,
-                seed=req.seed,
-                ref_images=final_ref_images,
-                output_path=raw_out,
-                preserve_rgba=preserve_rgba,
-                is_draft=False,
-                init_image=init_image,
-                mask_image=final_mask_path,
-                strength=strength,
-            )
-
-            self._update_job(
-                job_id,
-                step=0,
-                total_steps=final_steps,
-                message="Rendering seed-locked final image",
-            )
-
-            def _on_progress(step: int, total: int, msg: str) -> None:
-                if step == 0 and total == 0:
-                    self._update_job(job_id, message=msg)
-                    return
-                self._update_job(
-                    job_id,
-                    step=max(0, step),
-                    total_steps=max(1, total),
-                    message=msg,
-                )
-
-            raw_result_path = Path(
-                self.runner.run_generation(
-                    job_id, gen_req, preset, profile, on_progress=_on_progress
-                )
-            )
-            if self._is_cancelled(job_id):
-                raise JobCancelledError(f"Job {job_id} was cancelled")
-
-            # Determine exact target pixel dimensions.
-            orig_rgba = None
-            if is_asset_mode:
-                target_w = int(session_data.get("target_w") or res_plan.final_w)
-                target_h = int(session_data.get("target_h") or res_plan.final_h)
-            elif local_crop_path is not None and local_crop_path.is_file():
-                orig_rgba = load_rgba(local_crop_path)
-                target_h, target_w = orig_rgba.shape[:2]
-            elif anchor_bbox and len(anchor_bbox) == 4:
-                target_w = int(anchor_bbox[2]) - int(anchor_bbox[0])
-                target_h = int(anchor_bbox[3]) - int(anchor_bbox[1])
-            else:
-                target_w = res_plan.crop_w
-                target_h = res_plan.crop_h
-
-            gen_rgba = load_rgba(raw_result_path)
             upscaled = False
-            if res_plan.needs_upscale:
-                upscaler = self._get_upscaler_preset(
-                    req.upscaler_preset_id or session_data.get("upscaler_preset_id")
-                )
-                self._update_job(
-                    job_id,
-                    step=final_steps,
-                    total_steps=final_steps,
-                    message=f"Upscaling with {upscaler.id} (alpha-safe tiled)",
-                )
-
-                def _upscale_cb(in_path: Path, out_path: Path) -> Path:
-                    return Path(
-                        self.runner.run_upscale(job_id, in_path, out_path, upscaler, profile)
-                    )
-
-                gen_rgba = alpha_safe_upscale(
-                    img_rgba=gen_rgba,
-                    target_w=target_w,
-                    target_h=target_h,
-                    upscale_rgb_fn=_upscale_cb,
-                    temp_dir=final_dir / "upscale_tmp",
-                )
-                upscaled = True
-
+            tiled_refined = False
+            islands_processed = 1
             composite_applied = False
+            final_rgba: np.ndarray | None = None
+
+            # Automatic Multi-Island Decomposition: render disjoint Zone 3 islands at native 1:1.
             if (
-                orig_rgba is not None
+                res_plan.needs_upscale
+                and not is_asset_mode
+                and not req.strict_layout_lock
+                and local_crop_path is not None
                 and local_mask_path is not None
+                and local_crop_path.is_file()
                 and local_mask_path.is_file()
             ):
+                orig_rgba_check = load_rgba(local_crop_path)
+                chk_h, chk_w = orig_rgba_check.shape[:2]
+                max_island_dim = (
+                    profile.vram_safety_max_dim if res_plan.vram_safety_cap_applied else 2048
+                )
+                islands = detect_disjoint_mask_islands(
+                    local_mask_path,
+                    padding_ratio=0.35,
+                    max_render_dim=max_island_dim,
+                )
+                if islands:
+                    full_mask_arr = load_mask(local_mask_path, target_size=(chk_w, chk_h))
+                    assembled = np.zeros((chk_h, chk_w, 4), dtype=np.uint8)
+                    for idx, (ix1, iy1, ix2, iy2) in enumerate(islands):
+                        if self._is_cancelled(job_id):
+                            raise JobCancelledError(f"Job {job_id} was cancelled")
+                        island_dir = final_dir / f"island_{idx}"
+                        island_dir.mkdir(parents=True, exist_ok=True)
+                        island_crop_arr = orig_rgba_check[iy1:iy2, ix1:ix2]
+                        island_mask_arr = full_mask_arr[iy1:iy2, ix1:ix2]
+                        island_crop_path = island_dir / "crop.png"
+                        island_mask_path = island_dir / "mask.png"
+                        save_rgba(island_crop_arr, island_crop_path)
+                        from PIL import Image as _PILImage
+
+                        _PILImage.fromarray(island_mask_arr, mode="L").save(
+                            island_mask_path, format="PNG"
+                        )
+                        sub_plan = plan_resolution(
+                            mask_w=ix2 - ix1,
+                            mask_h=iy2 - iy1,
+                            doc_w=chk_w,
+                            doc_h=chk_h,
+                            profile=profile,
+                            base_padding_ratio=0.0,
+                            final_steps=final_steps,
+                            draft_steps=res_plan.draft_steps,
+                            vram_safety_cap=res_plan.vram_safety_cap_applied,
+                        )
+                        if not effective_smooth_edge or (
+                            preserve_rgba and (req_exp is None or int(req_exp) < 0)
+                        ):
+                            sub_eff_exp = 0
+                        else:
+                            sub_eff_exp = resolve_mask_expand_px(
+                                island_mask_path,
+                                req_exp,
+                                mode=mode,
+                                lock_original_alpha=req.lock_original_alpha,
+                            )
+                        if req.lock_original_alpha or (
+                            preserve_rgba and (req_exp is None or int(req_exp) < 0)
+                        ):
+                            sub_inf_exp = 0
+                        else:
+                            sub_inf_exp = resolve_inference_expand_px(
+                                island_mask_path,
+                                sub_eff_exp,
+                                sub_plan.final_w,
+                                sub_plan.final_h,
+                                mode=mode,
+                                lock_original_alpha=req.lock_original_alpha,
+                                requested_expand_px=req_exp,
+                            )
+                        sub_cov = compute_mask_coverage(island_mask_path)
+                        sub_ctx_mode = resolve_mask_context_mode(
+                            req_ctx_mode, sub_cov, prompt_for_ctx
+                        )
+                        sub_init, sub_mask_l, sub_masked_ref = prepare_inpaint_mask_and_init(
+                            local_crop_path=island_crop_path,
+                            local_mask_path=island_mask_path,
+                            target_w=sub_plan.final_w,
+                            target_h=sub_plan.final_h,
+                            out_dir=island_dir / "conditioning",
+                            prefix=f"island_{idx}",
+                            mask_expand_px=sub_inf_exp,
+                            soft_ref_edge_sigma=1.5 if sub_inf_exp > 0 else 0.0,
+                        )
+                        sub_refs: list[Path] = [
+                            sub_init if sub_ctx_mode == "preserve_scene" else sub_masked_ref
+                        ]
+                        if use_overview_ref and overview_path is not None:
+                            sub_refs.append(overview_path)
+                        sub_refs.extend(extra_ref_images)
+                        sub_prompt = wrap_prompt_with_context(
+                            prompt=prompt_for_ctx,
+                            spatial_hint=compute_spatial_hint(
+                                [ix1, iy1, ix2, iy2], chk_w, chk_h
+                            ),
+                            preserve_rgba=preserve_rgba,
+                            rgba_prefix=preset.rgba_prefix,
+                            rgba_suffix=preset.rgba_suffix,
+                            mode=mode,
+                            has_masked_hole_ref=(sub_ctx_mode == "gray_hole"),
+                            has_scene_preserve_mask=(sub_ctx_mode == "preserve_scene"),
+                            has_overview_ref=use_overview_ref,
+                            extra_ref_count=len(extra_ref_images),
+                            native_prompt_boost=effective_native_boost,
+                        )
+                        sub_seed = int(req.seed) + idx
+                        sub_out = island_dir / f"raw_seed_{sub_seed}.png"
+                        sub_req = GenerationRequest(
+                            prompt=sub_prompt,
+                            width=sub_plan.final_w,
+                            height=sub_plan.final_h,
+                            steps=final_steps,
+                            seed=sub_seed,
+                            ref_images=sub_refs,
+                            output_path=sub_out,
+                            preserve_rgba=preserve_rgba,
+                            is_draft=False,
+                            init_image=sub_init,
+                            mask_image=sub_mask_l,
+                            strength=1.0,
+                        )
+                        self._update_job(
+                            job_id,
+                            step=int(round((idx / float(len(islands))) * final_steps)),
+                            total_steps=final_steps,
+                            message=f"Rendering disjoint island {idx + 1}/{len(islands)} (native 1:1)",
+                        )
+                        sub_gen_path = Path(
+                            self.runner.run_generation(job_id, sub_req, preset, profile)
+                        )
+                        sub_comp = composite_zero_bleed(
+                            original_rgba=island_crop_arr,
+                            generated_rgba=sub_gen_path,
+                            mask_alpha=island_mask_arr,
+                            crop_w=ix2 - ix1,
+                            crop_h=iy2 - iy1,
+                            feather_px=req.feather_px,
+                            edge_blend=req.effective_edge_blend,
+                            ring_px=req.ring_px,
+                            color_match_strength=req.effective_color_match_strength,
+                            grain_match=req.grain_match,
+                            grain_strength=req.grain_strength,
+                            lock_original_alpha=req.lock_original_alpha,
+                            seed=sub_seed,
+                            mask_expand_px=sub_eff_exp,
+                            smooth_edge=effective_smooth_edge,
+                        )
+                        vis = sub_comp[:, :, 3] > 0
+                        dst_slice = assembled[iy1:iy2, ix1:ix2]
+                        dst_slice[vis] = sub_comp[vis]
+                    final_rgba = assembled
+                    upscaled = False
+                    tiled_refined = False
+                    composite_applied = True
+                    islands_processed = len(islands)
+
+            if final_rgba is None:
+                raw_out = final_dir / f"raw_seed_{req.seed}.png"
+                gen_req = GenerationRequest(
+                    prompt=wrapped_prompt,
+                    width=res_plan.final_w,
+                    height=res_plan.final_h,
+                    steps=final_steps,
+                    seed=req.seed,
+                    ref_images=final_ref_images,
+                    output_path=raw_out,
+                    preserve_rgba=preserve_rgba,
+                    is_draft=False,
+                    init_image=init_image,
+                    mask_image=final_mask_path,
+                    strength=strength,
+                )
+
                 self._update_job(
                     job_id,
-                    step=final_steps,
+                    step=0,
                     total_steps=final_steps,
-                    message="Applying 5-layer zero-bleed composite",
+                    message="Rendering seed-locked final image",
                 )
-                final_rgba = composite_zero_bleed(
-                    original_rgba=orig_rgba,
-                    generated_rgba=gen_rgba,
-                    mask_alpha=local_mask_path,
-                    crop_w=target_w,
-                    crop_h=target_h,
-                    feather_px=req.feather_px,
-                    edge_blend=req.effective_edge_blend,
-                    ring_px=req.ring_px,
-                    color_match_strength=req.effective_color_match_strength,
-                    grain_match=req.grain_match,
-                    grain_strength=req.grain_strength,
-                    lock_original_alpha=req.lock_original_alpha,
-                    seed=req.seed,
-                    mask_expand_px=effective_mask_expand_px,
-                    smooth_edge=effective_smooth_edge,
+
+                def _on_progress(step: int, total: int, msg: str) -> None:
+                    if step == 0 and total == 0:
+                        self._update_job(job_id, message=msg)
+                        return
+                    self._update_job(
+                        job_id,
+                        step=max(0, step),
+                        total_steps=max(1, total),
+                        message=msg,
+                    )
+
+                raw_result_path = Path(
+                    self.runner.run_generation(
+                        job_id, gen_req, preset, profile, on_progress=_on_progress
+                    )
                 )
-                composite_applied = True
-            else:
-                final_rgba = exact_fit_rgba(gen_rgba, target_w, target_h)
+                if self._is_cancelled(job_id):
+                    raise JobCancelledError(f"Job {job_id} was cancelled")
+
+                # Determine exact target pixel dimensions.
+                orig_rgba = None
+                if is_asset_mode:
+                    target_w = int(session_data.get("target_w") or res_plan.final_w)
+                    target_h = int(session_data.get("target_h") or res_plan.final_h)
+                elif local_crop_path is not None and local_crop_path.is_file():
+                    orig_rgba = load_rgba(local_crop_path)
+                    target_h, target_w = orig_rgba.shape[:2]
+                elif anchor_bbox and len(anchor_bbox) == 4:
+                    target_w = int(anchor_bbox[2]) - int(anchor_bbox[0])
+                    target_h = int(anchor_bbox[3]) - int(anchor_bbox[1])
+                else:
+                    target_w = res_plan.crop_w
+                    target_h = res_plan.crop_h
+
+                gen_rgba = load_rgba(raw_result_path)
+                if res_plan.needs_upscale:
+                    upscaler = self._get_upscaler_preset(
+                        req.upscaler_preset_id or session_data.get("upscaler_preset_id")
+                    )
+                    self._update_job(
+                        job_id,
+                        step=final_steps,
+                        total_steps=final_steps,
+                        message=f"Upscaling with {upscaler.id} (alpha-safe tiled)",
+                    )
+
+                    def _upscale_cb(in_path: Path, out_path: Path) -> Path:
+                        return Path(
+                            self.runner.run_upscale(job_id, in_path, out_path, upscaler, profile)
+                        )
+
+                    gen_rgba = alpha_safe_upscale(
+                        img_rgba=gen_rgba,
+                        target_w=target_w,
+                        target_h=target_h,
+                        upscale_rgb_fn=_upscale_cb,
+                        temp_dir=final_dir / "upscale_tmp",
+                    )
+                    upscaled = True
+
+                    # Optional Pass 2 Hi-Res Tiled Refine for sharper Zone 3 architectural/fine detail.
+                    if (
+                        req.tiled_refine
+                        and res_plan.upscale_factor >= 1.35
+                        and not is_asset_mode
+                    ):
+                        tile_overlap = 192
+                        tiles = compute_tile_grid(
+                            target_w,
+                            target_h,
+                            mask_alpha=local_mask_path,
+                            tile_size=1024,
+                            overlap=tile_overlap,
+                        )
+                        if tiles:
+                            clean_base = (
+                                strip_negative_prompt_block(prompt_for_ctx)
+                                if effective_native_boost and prompt_for_ctx
+                                else prompt_for_ctx.strip()
+                            )
+                            refine_prompt = (
+                                "Refine and sharpen fine photographic details, crisp textures, "
+                                "and architectural edges in <image1> while strictly preserving "
+                                "exact composition, geometry, lighting, and colors."
+                            )
+                            if clean_base:
+                                refine_prompt += f" {clean_base[:260]}"
+                            tiles_dir = final_dir / "tiled_refine"
+                            tiles_dir.mkdir(parents=True, exist_ok=True)
+                            refined_tiles: list[tuple[tuple[int, int, int, int], Path]] = []
+                            for t_idx, (tx1, ty1, tx2, ty2) in enumerate(tiles):
+                                if self._is_cancelled(job_id):
+                                    raise JobCancelledError(f"Job {job_id} was cancelled")
+                                rw = max(256, int(round((tx2 - tx1) / 32.0)) * 32)
+                                rh = max(256, int(round((ty2 - ty1) / 32.0)) * 32)
+                                tile_in = tiles_dir / f"tile_{t_idx}_in.png"
+                                tile_out = tiles_dir / f"tile_{t_idx}_out.png"
+                                save_rgba(
+                                    exact_fit_rgba(gen_rgba[ty1:ty2, tx1:tx2], rw, rh),
+                                    tile_in,
+                                )
+                                self._update_job(
+                                    job_id,
+                                    step=final_steps,
+                                    total_steps=final_steps,
+                                    message=f"Hi-Res Tiled Refine {t_idx + 1}/{len(tiles)}",
+                                )
+                                t_req = GenerationRequest(
+                                    prompt=refine_prompt,
+                                    width=rw,
+                                    height=rh,
+                                    steps=final_steps,
+                                    seed=req.seed,
+                                    ref_images=[tile_in],
+                                    output_path=tile_out,
+                                    preserve_rgba=False,
+                                    is_draft=False,
+                                    init_image=tile_in,
+                                    mask_image=None,
+                                    strength=req.tiled_refine_strength,
+                                )
+                                returned_tile = Path(
+                                    self.runner.run_generation(job_id, t_req, preset, profile)
+                                )
+                                refined_tiles.append(((tx1, ty1, tx2, ty2), returned_tile))
+                            gen_rgba = stitch_refined_tiles(
+                                gen_rgba,
+                                refined_tiles,
+                                overlap=tile_overlap,
+                                lab_anchor_sigma=40.0,
+                            )
+                            tiled_refined = True
+
+                if (
+                    orig_rgba is not None
+                    and local_mask_path is not None
+                    and local_mask_path.is_file()
+                ):
+                    self._update_job(
+                        job_id,
+                        step=final_steps,
+                        total_steps=final_steps,
+                        message="Applying 5-layer zero-bleed composite",
+                    )
+                    final_rgba = composite_zero_bleed(
+                        original_rgba=orig_rgba,
+                        generated_rgba=gen_rgba,
+                        mask_alpha=local_mask_path,
+                        crop_w=target_w,
+                        crop_h=target_h,
+                        feather_px=req.feather_px,
+                        edge_blend=req.effective_edge_blend,
+                        ring_px=req.ring_px,
+                        color_match_strength=req.effective_color_match_strength,
+                        grain_match=req.grain_match,
+                        grain_strength=req.grain_strength,
+                        lock_original_alpha=req.lock_original_alpha,
+                        seed=req.seed,
+                        mask_expand_px=effective_mask_expand_px,
+                        smooth_edge=effective_smooth_edge,
+                    )
+                    composite_applied = True
+                else:
+                    final_rgba = exact_fit_rgba(gen_rgba, target_w, target_h)
 
             final_out = final_dir / f"final_seed_{req.seed}.png"
             save_rgba(final_rgba, final_out)
@@ -1253,6 +1546,8 @@ class BackendService:
                 height=int(final_rgba.shape[0]),
                 anchor_bbox=anchor_bbox,
                 upscaled=upscaled,
+                tiled_refined=tiled_refined,
+                islands_processed=islands_processed,
                 preserve_rgba=preserve_rgba,
                 mask_expand_px=effective_mask_expand_px,
                 smooth_edge=effective_smooth_edge,
