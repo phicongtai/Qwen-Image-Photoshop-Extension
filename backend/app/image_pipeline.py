@@ -339,6 +339,19 @@ def _exterior_ring_mask(
     return in_ring & opaque
 
 
+def _masked_gaussian_blur(
+    img_f32: np.ndarray, valid_mask: np.ndarray, sigma: float
+) -> np.ndarray:
+    """Normalized Gaussian blur restricted strictly to `valid_mask` pixels."""
+    w = valid_mask.astype(np.float32)
+    num = cv2.GaussianBlur(img_f32 * w[:, :, None], (0, 0), sigmaX=sigma)
+    den = cv2.GaussianBlur(w, (0, 0), sigmaX=sigma)
+    out = np.zeros_like(img_f32)
+    ok = den > 1e-6
+    out[ok] = num[ok] / den[ok, None]
+    return out
+
+
 def calibrate_delta_lab(
     original_rgba: np.ndarray,
     generated_rgba: np.ndarray,
@@ -346,11 +359,18 @@ def calibrate_delta_lab(
     ring_px: int = 12,
     strength: float = 1.0,
 ) -> np.ndarray:
-    """Correct global L/a/b color drift measured strictly on opaque exterior-ring pixels.
+    """Correct global and boundary-seam L/a/b color drift in full float32 CIE LAB.
 
-    Only pixels where `mask_alpha == 0`, `orig_alpha > 200`, and `gen_alpha > 200` are
-    sampled. The inverse delta is applied strictly to visible generated pixels
-    (`gen_alpha > 0`), leaving fully transparent pixels untouched.
+    Pass 1 subtracts the median exterior-ring drift measured strictly on opaque pixels
+    where `mask_alpha == 0`, `orig_alpha > 200`, and `gen_alpha > 200` (fixing global
+    non-RePaint color shifts).
+
+    Pass 2 computes a one-sided, edge-aware boundary residual across the mask border
+    (comparing smoothed opaque exterior pixels against their nearest interior border
+    pixels) and diffuses it smoothly into the interior via a 5-scale Gaussian pyramid.
+    Distinct foreground objects touching the edge (`deltaE > 35`) are excluded so
+    their intentional colors stay uncontaminated. Fully transparent pixels remain
+    untouched.
     """
     orig = load_rgba(original_rgba)
     gen = load_rgba(generated_rgba)
@@ -361,27 +381,115 @@ def calibrate_delta_lab(
     if strength <= 0.0:
         return gen.copy()
 
-    ring = _exterior_ring_mask(mask, orig[:, :, 3], gen[:, :, 3], ring_px=ring_px)
-    if int(np.count_nonzero(ring)) < 16:
-        return gen.copy()
-
-    orig_lab = cv2.cvtColor(orig[:, :, :3], cv2.COLOR_RGB2LAB).astype(np.float32)
-    gen_lab = cv2.cvtColor(gen[:, :, :3], cv2.COLOR_RGB2LAB).astype(np.float32)
-
-    delta = np.median(gen_lab[ring] - orig_lab[ring], axis=0)
     visible = gen[:, :, 3] > 0
     if not np.any(visible):
         return gen.copy()
 
-    corrected_lab = gen_lab.copy()
-    corrected_lab[visible] = np.clip(
-        gen_lab[visible] - (delta * float(strength)), 0.0, 255.0
+    outside = mask == 0
+    inside = ~outside
+    if not np.any(inside) or not np.any(outside):
+        return gen.copy()
+
+    h, w = orig.shape[:2]
+    orig_f = orig[:, :, :3].astype(np.float32) / 255.0
+    gen_f = gen[:, :, :3].astype(np.float32) / 255.0
+    orig_lab = cv2.cvtColor(orig_f, cv2.COLOR_RGB2LAB)
+    gen_lab = cv2.cvtColor(gen_f, cv2.COLOR_RGB2LAB)
+
+    opaque_orig = orig[:, :, 3] > 200
+    opaque_gen = gen[:, :, 3] > 200
+    opaque_both = opaque_orig & opaque_gen
+
+    # Pass 1: Global exterior-ring median delta (handles non-RePaint global shift).
+    work_lab = gen_lab.copy()
+    ext_ring = _exterior_ring_mask(mask, orig[:, :, 3], gen[:, :, 3], ring_px=ring_px)
+    has_ext_ring = int(np.count_nonzero(ext_ring)) >= 16
+    if has_ext_ring:
+        delta = np.median(gen_lab[ext_ring] - orig_lab[ext_ring], axis=0)
+        work_lab[visible] = work_lab[visible] - (delta * float(strength))
+
+    # Pass 2: One-sided boundary-matched multi-scale harmonic color field.
+    valid_ext = outside & opaque_orig
+    valid_int = inside & opaque_gen
+    has_boundary_sides = (
+        int(np.count_nonzero(valid_ext)) >= 16
+        and int(np.count_nonzero(valid_int)) >= 16
     )
-    corrected_rgb = cv2.cvtColor(corrected_lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
+    if not has_ext_ring and not has_boundary_sides:
+        return gen.copy()
+
+    if has_boundary_sides:
+        orig_out_smooth = _masked_gaussian_blur(orig_lab, valid_ext, sigma=2.5)
+        work_in_smooth = _masked_gaussian_blur(work_lab, valid_int, sigma=2.5)
+
+        dist_in = cv2.distanceTransform(
+            inside.astype(np.uint8), distanceType=cv2.DIST_L2, maskSize=5
+        )
+        border_band = valid_int & (dist_in >= 1.0) & (dist_in <= 4.0)
+
+        ext_ys, ext_xs = np.where(valid_ext)
+        inv_ext = (~valid_ext).astype(np.uint8)
+        _, labels = cv2.distanceTransformWithLabels(
+            inv_ext,
+            distanceType=cv2.DIST_L2,
+            maskSize=5,
+            labelType=cv2.DIST_LABEL_PIXEL,
+        )
+
+        b_ys, b_xs = np.where(border_band)
+        if len(b_ys) >= 16:
+            nearest_idx = labels[b_ys, b_xs] - 1
+            n_ys = ext_ys[nearest_idx]
+            n_xs = ext_xs[nearest_idx]
+
+            res_b = orig_out_smooth[n_ys, n_xs] - work_in_smooth[b_ys, b_xs]
+            delta_e = np.linalg.norm(res_b, axis=1)
+            weights = np.exp(-0.5 * (delta_e / 16.0) ** 2).astype(np.float32)
+            weights[delta_e > 35.0] = 0.0
+
+            res_clamped = np.clip(
+                res_b,
+                np.array([-18.0, -12.0, -12.0], dtype=np.float32),
+                np.array([18.0, 12.0, 12.0], dtype=np.float32),
+            )
+
+            res_map = np.zeros((h, w, 3), dtype=np.float32)
+            w_map = np.zeros((h, w), dtype=np.float32)
+            res_map[b_ys, b_xs] = res_clamped * weights[:, None]
+            w_map[b_ys, b_xs] = weights
+
+            scales = (4.0, 14.0, 48.0, 140.0, 320.0)
+            acc_num = np.zeros((h, w, 3), dtype=np.float32)
+            acc_den = np.zeros((h, w), dtype=np.float32)
+            for idx, sig in enumerate(scales):
+                ds = max(1, int(sig // 6))
+                if ds > 1:
+                    sw, sh = max(4, w // ds), max(4, h // ds)
+                    r_s = cv2.resize(res_map, (sw, sh), interpolation=cv2.INTER_AREA)
+                    w_s = cv2.resize(w_map, (sw, sh), interpolation=cv2.INTER_AREA)
+                    r_blur = cv2.GaussianBlur(r_s, (0, 0), sigmaX=sig / ds)
+                    w_blur = cv2.GaussianBlur(w_s, (0, 0), sigmaX=sig / ds)
+                    r_blur = cv2.resize(r_blur, (w, h), interpolation=cv2.INTER_LINEAR)
+                    w_blur = cv2.resize(w_blur, (w, h), interpolation=cv2.INTER_LINEAR)
+                else:
+                    r_blur = cv2.GaussianBlur(res_map, (0, 0), sigmaX=sig)
+                    w_blur = cv2.GaussianBlur(w_map, (0, 0), sigmaX=sig)
+                prio = 8.0 ** (len(scales) - 1 - idx)
+                acc_num += r_blur * prio
+                acc_den += w_blur * prio
+
+            field = np.zeros((h, w, 3), dtype=np.float32)
+            ok = acc_den > 1e-7
+            field[ok] = acc_num[ok] / acc_den[ok, None]
+            work_lab[visible] = work_lab[visible] + field[visible] * float(strength)
+
+    work_lab[:, :, 0] = np.clip(work_lab[:, :, 0], 0.0, 100.0)
+    work_lab[:, :, 1] = np.clip(work_lab[:, :, 1], -127.0, 127.0)
+    work_lab[:, :, 2] = np.clip(work_lab[:, :, 2], -127.0, 127.0)
+    out_rgb = np.clip(cv2.cvtColor(work_lab, cv2.COLOR_LAB2RGB) * 255.0, 0.0, 255.0)
 
     out = gen.copy()
-    out[:, :, :3] = gen[:, :, :3]
-    out[visible, :3] = corrected_rgb[visible]
+    out[visible, :3] = np.round(out_rgb[visible]).astype(np.uint8)
     return out
 
 
@@ -407,8 +515,10 @@ def match_luminance_grain(
     if int(np.count_nonzero(ring)) < 16:
         return gen.copy()
 
-    orig_lab = cv2.cvtColor(orig[:, :, :3], cv2.COLOR_RGB2LAB).astype(np.float32)
-    gen_lab = cv2.cvtColor(gen[:, :, :3], cv2.COLOR_RGB2LAB).astype(np.float32)
+    orig_f = orig[:, :, :3].astype(np.float32) / 255.0
+    gen_f = gen[:, :, :3].astype(np.float32) / 255.0
+    orig_lab = cv2.cvtColor(orig_f, cv2.COLOR_RGB2LAB)
+    gen_lab = cv2.cvtColor(gen_f, cv2.COLOR_RGB2LAB)
 
     orig_l = orig_lab[:, :, 0]
     gen_l = gen_lab[:, :, 0]
@@ -419,9 +529,9 @@ def match_luminance_grain(
     orig_std = float(np.std(orig_hp[ring]))
     gen_std = float(np.std(gen_hp[ring]))
     target_noise_std = max(0.0, orig_std - gen_std) * float(strength)
-    target_noise_std = min(target_noise_std, 12.0)
+    target_noise_std = min(target_noise_std, 4.7)
 
-    if target_noise_std < 0.05:
+    if target_noise_std < 0.02:
         return gen.copy()
 
     visible = gen[:, :, 3] > 0
@@ -432,12 +542,12 @@ def match_luminance_grain(
     noise = rng.normal(loc=0.0, scale=target_noise_std, size=gen_l.shape).astype(np.float32)
 
     out_lab = gen_lab.copy()
-    out_lab[visible, 0] = np.clip(gen_l[visible] + noise[visible], 0.0, 255.0)
-    out_rgb = cv2.cvtColor(out_lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
+    out_lab[visible, 0] = np.clip(gen_l[visible] + noise[visible], 0.0, 100.0)
+    out_rgb = np.clip(cv2.cvtColor(out_lab, cv2.COLOR_LAB2RGB) * 255.0, 0.0, 255.0)
 
     out = gen.copy()
     out[:, :, :3] = gen[:, :, :3]
-    out[visible, :3] = out_rgb[visible]
+    out[visible, :3] = np.round(out_rgb[visible]).astype(np.uint8)
     return out
 
 
@@ -460,6 +570,7 @@ def compute_inward_feather_mask(mask_alpha: np.ndarray, feather_px: int = 4) -> 
         inside.astype(np.uint8), distanceType=cv2.DIST_L2, maskSize=5
     )
     ramp = np.clip(dist / float(feather_px), 0.0, 1.0)
+    ramp = ramp * ramp * (3.0 - 2.0 * ramp)
     inward = np.where(inside, base * ramp, 0.0).astype(np.float32)
     return inward
 

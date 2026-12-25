@@ -499,3 +499,61 @@ def test_wrap_prompt_native_prompt_boost_toggle() -> None:
     )
     assert "crisp silhouette edges" in boosted_asset
     assert plain_asset == "sapphire crest icon"
+
+
+def test_delta_lab_eliminates_repaint_interior_boundary_seam() -> None:
+    """Fix spatially-varying interior shift even when RePaint keeps exterior delta at zero."""
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    grad = np.zeros((h, w, 3), dtype=np.float32)
+    grad[:, :, 0] = 110.0 + 0.12 * xx + 0.08 * yy
+    grad[:, :, 1] = 116.0 + 0.10 * xx + 0.08 * yy
+    grad[:, :, 2] = 138.0 + 0.08 * xx + 0.06 * yy
+    orig = np.zeros((h, w, 4), dtype=np.uint8)
+    orig[:, :, :3] = np.clip(np.round(grad), 0, 255).astype(np.uint8)
+    orig[:, :, 3] = 255
+
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[48:208, 64:224] = 255
+
+    # Exterior is identical to orig (median ext_ring delta == 0).
+    # Interior has a spatially varying cooler/darker shift.
+    gen = orig.copy()
+    t = np.clip((yy - 48.0) / 160.0, 0.0, 1.0)
+    shift_r = -5.0 * (1.0 - t) - 3.0 * t
+    shift_g = -4.0 * (1.0 - t) - 2.0 * t
+    shift_b = -1.0 * (1.0 - t) - 3.0 * t
+    inside = mask == 255
+    gen_f = gen[:, :, :3].astype(np.float32)
+    gen_f[:, :, 0] = np.where(inside, gen_f[:, :, 0] + shift_r, gen_f[:, :, 0])
+    gen_f[:, :, 1] = np.where(inside, gen_f[:, :, 1] + shift_g, gen_f[:, :, 1])
+    gen_f[:, :, 2] = np.where(inside, gen_f[:, :, 2] + shift_b, gen_f[:, :, 2])
+    gen[:, :, :3] = np.clip(np.round(gen_f), 0, 255).astype(np.uint8)
+
+    corrected = calibrate_delta_lab(orig, gen, mask, ring_px=12, strength=1.0)
+
+    # Measure across-seam RGB jump along the left vertical edge (x=64, y=60..196).
+    out_orig = orig[60:196, 58:62, :3].astype(np.float32).mean(axis=(0, 1))
+    in_before = gen[60:196, 65:69, :3].astype(np.float32).mean(axis=(0, 1))
+    in_after = corrected[60:196, 65:69, :3].astype(np.float32).mean(axis=(0, 1))
+
+    jump_before = float(np.linalg.norm(in_before - out_orig))
+    jump_after = float(np.linalg.norm(in_after - out_orig))
+    assert jump_after < jump_before * 0.25
+    assert jump_after < 1.0
+
+
+def test_delta_lab_preserves_distinct_foreground_object_color() -> None:
+    """Distinct foreground objects touching the border (deltaE > 35) must not shift color."""
+    h, w = 160, 160
+    orig = np.full((h, w, 4), [25, 45, 110, 255], dtype=np.uint8)  # dark blue background
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[32:128, 32:128] = 255
+
+    gen = orig.copy()
+    gen[32:128, 32:128, :3] = [220, 40, 35]  # bright red object (deltaE >> 35)
+
+    corrected = calibrate_delta_lab(orig, gen, mask, ring_px=12, strength=1.0)
+    mean_before = gen[40:120, 40:120, :3].astype(np.float32).mean(axis=(0, 1))
+    mean_after = corrected[40:120, 40:120, :3].astype(np.float32).mean(axis=(0, 1))
+    assert float(np.linalg.norm(mean_after - mean_before)) < 2.0

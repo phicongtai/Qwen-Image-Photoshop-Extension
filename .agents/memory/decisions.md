@@ -132,3 +132,12 @@
   1. Raise the smart `--vae-tiling` threshold from `> 640px` to `> 1024px` and increase `--vae-tile-size` from `512` to `1024` in `SDRunner.build_cli_command`.
   2. Automatically use `qwen_image_2_1_prefix_cache_type=f16` for renders within Tier `0.5K`/`1K` (`max(width, height) <= 1376` and `width * height <= 1_150_000`), falling back to `profile.prefix_cache_type` (`q8_0` on `ultra_low`) above `1K`.
 - **Rationale**: Eliminates the vertical VAE tile seam observed at `x=497` on `992x2048` (`1.5K`) renders caused by splitting the width into two `512px` tiles, while maximizing reference-conditioning precision on `<= 1K` renders without overflowing 4 GB VRAM.
+
+## DEC-022: One-Sided Harmonic Boundary Color Matching in Float32 CIE LAB & C1 Smoothstep Feather
+- **Status**: Accepted
+- **Decision**:
+  1. Upgrade `calibrate_delta_lab` in `backend/app/image_pipeline.py` to operate in full `float32` CIE LAB (`L in [0, 100]`, `a, b in [-127, 127]`) eliminating `uint8` quantization steps.
+  2. Keep Pass 1 (global exterior-ring median subtraction) and add Pass 2 (one-sided masked Gaussian smoothing on each side of the border, nearest-exterior pixel pairing via `cv2.distanceTransformWithLabels`, edge-aware CIE76 weighting `exp(-0.5 * (deltaE / 16)^2)` hard-zeroed above `deltaE > 35`, softly clamped residuals, and a 5-scale normalized Gaussian diffusion pyramid `(4, 14, 48, 140, 320)`).
+  3. Upgrade `match_luminance_grain` to full `float32` CIE LAB with `np.round` (eliminating `uint8` truncation darkening of `~0.5` RGB across the entire interior).
+  4. Upgrade `compute_inward_feather_mask` ramp to C1 smoothstep (`t^2 * (3 - 2t)`) while retaining strict `0.0` exterior clipping.
+- **Rationale**: RePaint preserves exterior pixels (`ext_ring delta ≈ 0`), leaving spatially-varying interior luminance/tint shifts uncorrected under global-only Delta-LAB; Pass 2 + float32 grain eliminate the visible rectangular seam (verified on real production `composite_zero_bleed`: boundary RGB L2 dropped `4.17 -> 0.83` vs natural gradient `0.37`, `0 px` bleed) while leaving distinct foreground objects (`deltaE > 35`) untouched.
