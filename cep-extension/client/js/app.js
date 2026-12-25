@@ -11,34 +11,7 @@
         multi_reference: "Multi-Ref Fill",
         text_to_image: "Generate Image"
     };
-    var QUICK_PROMPTS = {
-        remove: "",
-        clean_bg: "remove all background clutter, studio lighting stands, cables, props, and bystanders; cleanly reconstruct the authentic surrounding architecture and depth with original lighting, perspective, and natural photographic texture",
-        soft_bokeh: "soft out-of-focus bokeh background matching ambient lighting",
-        fix_light: "balanced natural lighting matching the surrounding environment, smooth shadows",
-        magic_glow: "soft subtle glowing light particles blending naturally with the scene"
-    };
-    var QUICK_CHIP_IDS = {
-        remove: "quickPromptRemove",
-        clean_bg: "quickPromptCleanBg",
-        soft_bokeh: "quickPromptBokeh",
-        fix_light: "quickPromptLight",
-        magic_glow: "quickPromptAura"
-    };
-    var STYLE_PROMPTS = {
-        match: "",
-        cosplay_photo: "photorealistic cosplay photography, crisp DSLR studio lighting, natural skin texture, authentic fabric detail, seamless camera depth of field",
-        anime: "polished anime 2.5D illustration, clean expressive linework, luminous cel-shaded highlights, vibrant harmonious colors",
-        cinematic: "cinematic moody film grading, dramatic rim lighting, atmospheric depth, subtle bokeh, editorial portrait composition",
-        magic_vfx: "ethereal glowing magic VFX particles, soft volumetric light aura, delicate energy wisps blending naturally with the subject"
-    };
-    var STYLE_CHIP_IDS = {
-        match: "styleChipMatch",
-        cosplay_photo: "styleChipCosplay",
-        anime: "styleChipAnime",
-        cinematic: "styleChipCinematic",
-        magic_vfx: "styleChipVfx"
-    };
+    var CLEAN_BG_PROMPT = "Remove all background clutter, photography light stands, softboxes, tripods, cables, studio gear, props, bottles, and unrelated bystanders or people inside the masked area. Reconstruct a clean, continuous, authentic background that strictly matches the surrounding architecture, walls, ceiling structures, floor perspective, natural depth of field, ambient lighting direction, shadows, color grading, and real camera grain.";
     var ASSET_STYLE_PROMPTS = {
         icon_3d: "clean 3D rendered game icon, centered single subject, smooth studio lighting, crisp silhouette, isolated object",
         icon_flat: "clean modern flat vector UI icon, crisp bold shapes, minimal balanced palette, centered isolated object",
@@ -75,7 +48,6 @@
         docContext: null,
         lastExport: null,
         rgbaUserOverride: null,
-        selectedStyle: "match",
         assetStyle: "none",
         refs: [],
         assetRefs: [],
@@ -469,50 +441,79 @@
         return "generative_fill";
     }
 
-    function selectStyleChip(styleKey) {
-        if (!STYLE_CHIP_IDS[styleKey]) {
-            styleKey = "match";
+    function syncCleanBgButton() {
+        var btn = el("cleanBgBtn");
+        var promptNode = el("promptInput");
+        if (!btn || !promptNode) {
+            return;
         }
-        state.selectedStyle = styleKey;
-        var key;
-        for (key in STYLE_CHIP_IDS) {
-            if (STYLE_CHIP_IDS.hasOwnProperty(key)) {
-                var chip = el(STYLE_CHIP_IDS[key]);
-                if (chip) {
-                    if (key === styleKey) {
-                        addClass(chip, "active");
-                    } else {
-                        removeClass(chip, "active");
-                    }
-                }
-            }
+        var trimmed = promptNode.value.replace(/^\s+|\s+$/g, "");
+        if (trimmed === CLEAN_BG_PROMPT) {
+            addClass(btn, "active");
+        } else {
+            removeClass(btn, "active");
         }
     }
 
-    function applyStyleToPrompt(userPrompt) {
-        if (!userPrompt) {
-            return "";
-        }
-        var suffix = STYLE_PROMPTS[state.selectedStyle] || "";
-        if (!suffix) {
-            return userPrompt;
-        }
-        return userPrompt + ", " + suffix;
-    }
-
-    function applyQuickPrompt(quickKey) {
+    function handleCleanBgClick() {
         var promptNode = el("promptInput");
         if (!promptNode) {
             return;
         }
-        if (quickKey === "remove") {
+        var trimmed = promptNode.value.replace(/^\s+|\s+$/g, "");
+        if (trimmed === CLEAN_BG_PROMPT) {
             promptNode.value = "";
-            selectStyleChip("match");
-        } else if (QUICK_PROMPTS.hasOwnProperty(quickKey)) {
-            promptNode.value = QUICK_PROMPTS[quickKey];
+        } else {
+            promptNode.value = CLEAN_BG_PROMPT;
         }
+        syncCleanBgButton();
         syncModeAndRgbaUi();
         promptNode.focus();
+    }
+
+    function updateSectionSummaries() {
+        var ctxSel = el("maskContextSelect");
+        var tierSel = el("draftTierSelect");
+        var tiledChk = el("tiledRefineToggle");
+        var ctxLabel = "Auto";
+        if (ctxSel) {
+            if (ctxSel.value === "preserve_scene") {
+                ctxLabel = "Scene";
+            } else if (ctxSel.value === "gray_hole") {
+                ctxLabel = "Hole";
+            }
+        }
+        var tierLabel = (tierSel && tierSel.value === "1K") ? "1K" : "0.5K";
+        var qText = ctxLabel + " \u2022 " + tierLabel;
+        if (tiledChk && tiledChk.checked) {
+            qText += " \u2022 Tiled";
+        }
+        setText("qualitySummaryPill", qText);
+
+        var gpuText = el("gpuProfileBadge") ? el("gpuProfileBadge").textContent : "Auto";
+        var maxText = el("maxResBadge") ? el("maxResBadge").textContent : "Model: 2K";
+        var shortMax = maxText.replace("Model: ", "").replace("VRAM Cap: ", "Cap ");
+        setText("engineSummaryPill", (gpuText || "Auto") + " \u2022 " + (shortMax || "2K"));
+
+        var liveMask = el("liveMaskPill");
+        if (liveMask) {
+            var srcShort = "Auto";
+            if (state.docContext && state.docContext.hasDocument) {
+                if (state.docContext.maskSource === "selection") {
+                    srcShort = "Selection";
+                } else if (state.docContext.maskSource === "layer_mask") {
+                    srcShort = "Layer Mask";
+                } else if (state.docContext.hasEmptyCanvas) {
+                    srcShort = "Empty";
+                } else {
+                    srcShort = "Full Canvas";
+                }
+            }
+            var planTier = (state.lastDraftPlan && state.lastDraftPlan.tier)
+                ? state.lastDraftPlan.tier
+                : (shortMax || "2K");
+            liveMask.textContent = srcShort + " \u2022 " + String(planTier);
+        }
     }
 
     function syncModeAndRgbaUi() {
@@ -556,6 +557,8 @@
                 rgbaCheck.checked = !!state.docContext.hasTransparency;
             }
         }
+        syncCleanBgButton();
+        updateSectionSummaries();
     }
 
     function makeJobWorkDir(tag) {
@@ -603,6 +606,7 @@
         } else {
             setText("maxResBadge", "Model: 2K");
         }
+        updateSectionSummaries();
     }
 
     function populatePresets(presets) {
@@ -674,6 +678,22 @@
                 warnEl.textContent = "";
                 addClass(warnEl, "hidden");
             }
+        }
+        if (el("liveMaskPill")) {
+            var srcP = "Auto";
+            if (state.docContext && state.docContext.hasDocument) {
+                if (state.docContext.maskSource === "selection") {
+                    srcP = "Selection";
+                } else if (state.docContext.maskSource === "layer_mask") {
+                    srcP = "Layer Mask";
+                } else if (state.docContext.hasEmptyCanvas) {
+                    srcP = "Empty";
+                } else {
+                    srcP = "Full Canvas";
+                }
+            }
+            var tName = plan.tier ? String(plan.tier) : "2K";
+            el("liveMaskPill").textContent = srcP + " \u2022 " + tName + (plan.needs_upscale ? " +" : "");
         }
     }
 
@@ -1474,7 +1494,7 @@
         setProgressStage("Export", 10, "Auto-capturing mask & full canvas...");
 
         var adv = collectAdvancedOptions();
-        var styledPrompt = prompt ? applyStyleToPrompt(prompt) : "";
+        var styledPrompt = prompt;
 
         /* Always refresh live Photoshop context so Selection / Layer Mask is captured automatically. */
         refreshDocumentContext(function () {
@@ -1730,6 +1750,10 @@
         }
     }
 
+    function toggleQualityDrawer() {
+        toggleAccordion("qualityDrawer", "qualityToggleBtn", "qualityChevron");
+    }
+
     function toggleRefsDrawer() {
         toggleAccordion("refsDrawer", "refsToggleBtn", "refsChevron");
     }
@@ -1824,12 +1848,26 @@
             switchVariationByDelta(1);
         };
         el("renderAnotherSeedBtn").onclick = handleRenderAnotherSeed;
+        el("cleanBgBtn").onclick = handleCleanBgClick;
+        el("qualityToggleBtn").onclick = toggleQualityDrawer;
         el("refsToggleBtn").onclick = toggleRefsDrawer;
         el("advancedToggleBtn").onclick = toggleAdvancedDrawer;
         el("hardwareProfileSelect").onchange = requestPlanPreview;
         el("contextPaddingInput").onchange = requestPlanPreview;
+        if (el("maskContextSelect")) {
+            el("maskContextSelect").onchange = updateSectionSummaries;
+        }
         if (el("draftTierSelect")) {
-            el("draftTierSelect").onchange = requestPlanPreview;
+            el("draftTierSelect").onchange = function () {
+                updateSectionSummaries();
+                requestPlanPreview();
+            };
+        }
+        if (el("tiledRefineToggle")) {
+            el("tiledRefineToggle").onchange = updateSectionSummaries;
+        }
+        if (el("smoothEdgeToggle")) {
+            el("smoothEdgeToggle").onchange = updateSectionSummaries;
         }
         el("vramSafetyCapToggle").onchange = function () {
             if (state.statusData) {
@@ -1838,6 +1876,7 @@
             requestPlanPreview();
         };
         el("promptInput").oninput = function () {
+            syncCleanBgButton();
             if (!state.running) {
                 setText("primaryActionBtn", getPrimaryActionLabel());
             }
@@ -1871,20 +1910,6 @@
             handleRenderFinalClick();
         };
 
-        var qKey;
-        for (qKey in QUICK_CHIP_IDS) {
-            if (QUICK_CHIP_IDS.hasOwnProperty(qKey)) {
-                (function (key) {
-                    var qBtn = el(QUICK_CHIP_IDS[key]);
-                    if (qBtn) {
-                        qBtn.onclick = function () {
-                            applyQuickPrompt(key);
-                        };
-                    }
-                })(qKey);
-            }
-        }
-
         var aKey;
         for (aKey in ASSET_CHIP_IDS) {
             if (ASSET_CHIP_IDS.hasOwnProperty(aKey)) {
@@ -1896,20 +1921,6 @@
                         };
                     }
                 })(aKey);
-            }
-        }
-
-        var sKey;
-        for (sKey in STYLE_CHIP_IDS) {
-            if (STYLE_CHIP_IDS.hasOwnProperty(sKey)) {
-                (function (key) {
-                    var chipBtn = el(STYLE_CHIP_IDS[key]);
-                    if (chipBtn) {
-                        chipBtn.onclick = function () {
-                            selectStyleChip(key);
-                        };
-                    }
-                })(sKey);
             }
         }
 
@@ -1988,6 +1999,7 @@
         }
         renderRefTray();
         renderAssetRefTray();
+        updateSectionSummaries();
         refreshDocumentContext();
 
         checkBackendPassive();

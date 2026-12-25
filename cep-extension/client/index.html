@@ -31,32 +31,13 @@
 
     <!-- Primary Prompt & Action Card -->
     <section class="studio-card hero-card">
-      <textarea id="promptInput" class="prompt-textarea" rows="3" placeholder="Leave empty to remove selected object, or describe what to fill..."></textarea>
+      <textarea id="promptInput" class="prompt-textarea" rows="3" placeholder="Leave empty to remove object, or describe what to edit..."></textarea>
 
-      <!-- Edit / Fill Controls -->
+      <!-- Edit / Fill Clean Action Bar -->
       <div id="editControlsWrap">
-        <!-- Simple One-Click Quick Prompts -->
-        <div class="row-group">
-          <span class="mini-label">Quick</span>
-          <div id="quickPromptRow" class="chip-row">
-            <button id="quickPromptRemove" type="button" class="chip-btn quick-chip" data-quick="remove">Remove</button>
-            <button id="quickPromptCleanBg" type="button" class="chip-btn quick-chip" data-quick="clean_bg">Clean BG</button>
-            <button id="quickPromptBokeh" type="button" class="chip-btn quick-chip" data-quick="soft_bokeh">Soft Bokeh</button>
-            <button id="quickPromptLight" type="button" class="chip-btn quick-chip" data-quick="fix_light">Fix Light</button>
-            <button id="quickPromptAura" type="button" class="chip-btn quick-chip" data-quick="magic_glow">Magic Glow</button>
-          </div>
-        </div>
-
-        <!-- Calm Style Chips -->
-        <div class="row-group">
-          <span class="mini-label">Style</span>
-          <div id="styleChipsRow" class="chip-row">
-            <button id="styleChipMatch" type="button" class="chip-btn style-chip active" data-style="match">Original</button>
-            <button id="styleChipCosplay" type="button" class="chip-btn style-chip" data-style="cosplay_photo">Cosplay</button>
-            <button id="styleChipAnime" type="button" class="chip-btn style-chip" data-style="anime">Anime</button>
-            <button id="styleChipCinematic" type="button" class="chip-btn style-chip" data-style="cinematic">Cinematic</button>
-            <button id="styleChipVfx" type="button" class="chip-btn style-chip" data-style="magic_vfx">VFX</button>
-          </div>
+        <div class="prompt-action-bar">
+          <button id="cleanBgBtn" type="button" class="clean-bg-pill" title="Fill precision background cleanup prompt (click again to clear)">&#10022; Clean Background</button>
+          <span id="liveMaskPill" class="live-mask-pill">Auto &bull; 2K</span>
         </div>
       </div>
 
@@ -84,7 +65,7 @@
             </div>
           </div>
           <div id="assetRefTray" class="ref-tray">
-            <span class="ref-empty">Optional — leave empty for pure Text-to-Image</span>
+            <span class="ref-empty">Optional &mdash; leave empty for pure Text-to-Image</span>
           </div>
         </div>
 
@@ -110,9 +91,12 @@
           </div>
         </div>
         <div class="asset-rgba-row">
-          <label class="toggle-inline" title="Generate with native Qwen-Image-2.1 32-bit RGBA transparent background">
-            <input type="checkbox" id="assetRgbaToggle" checked="checked" />
-            <span>Transparent PNG (RGBA)</span>
+          <label class="switch-item switch-item-full" title="Generate with native Qwen-Image-2.1 32-bit RGBA transparent background">
+            <span class="switch-label">Transparent PNG (RGBA)</span>
+            <span class="pill-switch">
+              <input type="checkbox" id="assetRgbaToggle" checked="checked" />
+              <span class="switch-slider"></span>
+            </span>
           </label>
         </div>
       </div>
@@ -167,7 +151,7 @@
           <button id="varPrevBtn" type="button" class="btn-subtle-sm">&lt;</button>
           <span id="varCounterLabel" class="var-counter">1 / 1</span>
           <button id="varNextBtn" type="button" class="btn-subtle-sm">&gt;</button>
-          <button id="renderAnotherSeedBtn" type="button" class="btn-subtle-sm">New Seed</button>
+          <button id="renderAnotherSeedBtn" type="button" class="btn-subtle-sm">+ Seed</button>
         </div>
       </div>
       <div id="activeGroupLabel" class="group-hint"></div>
@@ -205,10 +189,104 @@
       </div>
     </section>
 
-    <!-- Collapsed Extra References Accordion -->
+    <!-- Section 1: Mask & Quality -->
+    <section id="qualityAccordion" class="accordion-card">
+      <button id="qualityToggleBtn" type="button" class="accordion-header" aria-expanded="false">
+        <span class="accordion-title"><span id="qualityChevron" class="chevron">&#9656;</span> Mask &amp; Quality</span>
+        <span id="qualitySummaryPill" class="summary-pill">Auto &bull; 0.5K</span>
+      </button>
+      <div id="qualityDrawer" class="accordion-body hidden">
+        <div class="form-row-grid">
+          <div class="form-col">
+            <label for="maskContextSelect" class="form-label">Mask Context</label>
+            <select id="maskContextSelect" class="ps-select">
+              <option value="auto" selected="selected">Auto (Smart)</option>
+              <option value="preserve_scene">Preserve Scene</option>
+              <option value="gray_hole">Gray Hole</option>
+            </select>
+          </div>
+          <div class="form-col">
+            <label for="draftTierSelect" class="form-label">Draft Quality</label>
+            <select id="draftTierSelect" class="ps-select">
+              <option value="auto" selected="selected">0.5K Fast</option>
+              <option value="1K">1K Sharp</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="switch-grid">
+          <label class="switch-item" title="ON: tight smooth transition around mask edge (recommended). OFF: crisp 1px edge strictly on original mask.">
+            <span class="switch-label">Smooth Edge</span>
+            <span class="pill-switch">
+              <input type="checkbox" id="smoothEdgeToggle" checked="checked" />
+              <span class="switch-slider"></span>
+            </span>
+          </label>
+          <label class="switch-item" title="Optional Pass 2 tiled diffusion sharpening with seamless LAB + cosine stitching when Zone 3 masks exceed 2K.">
+            <span class="switch-label">Hi-Res Tiled</span>
+            <span class="pill-switch">
+              <input type="checkbox" id="tiledRefineToggle" />
+              <span class="switch-slider"></span>
+            </span>
+          </label>
+          <label class="switch-item" title="Match real camera luminance and chroma grain inside the edited region.">
+            <span class="switch-label">Grain Match</span>
+            <span class="pill-switch">
+              <input type="checkbox" id="grainMatchToggle" checked="checked" />
+              <span class="switch-slider"></span>
+            </span>
+          </label>
+          <label class="switch-item" title="Prevent painting outside originally opaque pixels.">
+            <span class="switch-label">Lock Alpha</span>
+            <span class="pill-switch">
+              <input type="checkbox" id="lockAlphaToggle" />
+              <span class="switch-slider"></span>
+            </span>
+          </label>
+        </div>
+
+        <div class="form-row-grid">
+          <div class="form-col">
+            <label for="edgeBlendSelect" class="form-label">Edge Blend</label>
+            <select id="edgeBlendSelect" class="ps-select">
+              <option value="delta_lab">Delta-LAB</option>
+              <option value="color_match">Color Match</option>
+              <option value="feather">Feather Only</option>
+            </select>
+          </div>
+          <div class="form-col">
+            <label for="maskExpandInput" class="form-label">Expand (-1 Auto)</label>
+            <input id="maskExpandInput" type="number" class="ps-input" min="-1" max="64" value="-1" />
+          </div>
+        </div>
+
+        <div class="form-row-grid">
+          <div class="form-col">
+            <label for="maskFeatherInput" class="form-label">Feather px</label>
+            <input id="maskFeatherInput" type="number" class="ps-input" min="0" max="64" value="4" />
+          </div>
+          <div class="form-col">
+            <label for="contextPaddingInput" class="form-label">Padding %</label>
+            <input id="contextPaddingInput" type="number" class="ps-input" min="0" max="150" value="35" />
+          </div>
+        </div>
+
+        <div class="form-row form-row-last">
+          <label id="rgbaToggleLabel" class="switch-item switch-item-full" title="Preserve 32-bit RGBA transparent background">
+            <span class="switch-label">Preserve RGBA Transparency</span>
+            <span class="pill-switch">
+              <input type="checkbox" id="rgbaToggle" />
+              <span class="switch-slider"></span>
+            </span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <!-- Section 2: Extra References -->
     <section id="refsAccordion" class="accordion-card">
       <button id="refsToggleBtn" type="button" class="accordion-header" aria-expanded="false">
-        <span><span id="refsChevron" class="chevron">&#9656;</span> Extra References (<span id="refCountLabel">0</span>/<span id="refMaxLabel">10</span>)</span>
+        <span class="accordion-title"><span id="refsChevron" class="chevron">&#9656;</span> Extra References (<span id="refCountLabel">0</span>/<span id="refMaxLabel">10</span>)</span>
       </button>
       <div id="refsDrawer" class="accordion-body hidden">
         <div class="helper-note">Selection mask and canvas context are captured automatically. Add extra images only for reference transfer.</div>
@@ -223,13 +301,13 @@
       </div>
     </section>
 
-    <!-- Collapsed Settings & Hardware Accordion -->
-    <section class="accordion-card">
+    <!-- Section 3: Engine & Hardware -->
+    <section id="engineAccordion" class="accordion-card">
       <button id="advancedToggleBtn" type="button" class="accordion-header" aria-expanded="false">
-        <span><span id="advancedChevron" class="chevron">&#9656;</span> Settings &amp; Hardware</span>
+        <span class="accordion-title"><span id="advancedChevron" class="chevron">&#9656;</span> Engine &amp; Hardware</span>
+        <span id="engineSummaryPill" class="summary-pill">Auto &bull; 2K</span>
       </button>
       <div id="advancedDrawer" class="accordion-body hidden">
-        <!-- Technical Readouts moved neatly out of the main flow -->
         <div class="status-grid">
           <span id="autoContextBadge" class="meta-pill">Auto: Mask + Canvas</span>
           <span id="modeBadge" class="meta-pill">Generative Fill</span>
@@ -251,11 +329,14 @@
               <option value="text_to_image">Txt2Img</option>
             </select>
           </div>
-          <div class="form-col checkbox-col">
-            <label id="rgbaToggleLabel" class="toggle-inline" title="Preserve 32-bit RGBA transparent background">
-              <input type="checkbox" id="rgbaToggle" />
-              <span>Preserve RGBA</span>
-            </label>
+          <div class="form-col">
+            <label for="hardwareProfileSelect" class="form-label">Hardware Profile</label>
+            <select id="hardwareProfileSelect" class="ps-select">
+              <option value="auto">Auto Detect</option>
+              <option value="ultra_low">Ultra-Low (4-6G)</option>
+              <option value="mid">Mid (8-12G)</option>
+              <option value="high">High Warm (16G+)</option>
+            </select>
           </div>
         </div>
 
@@ -267,16 +348,6 @@
         <div class="form-row">
           <label for="upscalerPresetSelect" class="form-label">Upscaler Preset</label>
           <select id="upscalerPresetSelect" class="ps-select"></select>
-        </div>
-
-        <div class="form-row">
-          <label for="hardwareProfileSelect" class="form-label">Hardware Profile</label>
-          <select id="hardwareProfileSelect" class="ps-select">
-            <option value="auto">Auto Detect</option>
-            <option value="ultra_low">Ultra-Low (4-6 GB VRAM)</option>
-            <option value="mid">Mid (8-12 GB VRAM)</option>
-            <option value="high">High Warm (16+ GB VRAM)</option>
-          </select>
         </div>
 
         <div class="form-row">
@@ -302,91 +373,33 @@
           <label for="seedInput" class="form-label">Seed (-1 = Random)</label>
           <div class="inline-control">
             <input id="seedInput" type="number" class="ps-input" value="-1" />
-            <label class="toggle-inline compact">
-              <input type="checkbox" id="seedLockToggle" />
-              <span>Lock</span>
+            <label class="switch-item compact">
+              <span class="switch-label">Lock</span>
+              <span class="pill-switch pill-switch-sm">
+                <input type="checkbox" id="seedLockToggle" />
+                <span class="switch-slider"></span>
+              </span>
             </label>
           </div>
         </div>
 
-        <div class="form-row-grid">
-          <div class="form-col">
-            <label for="contextPaddingInput" class="form-label">Padding %</label>
-            <input id="contextPaddingInput" type="number" class="ps-input" min="0" max="150" value="35" />
-          </div>
-          <div class="form-col">
-            <label for="maskFeatherInput" class="form-label">Feather px</label>
-            <input id="maskFeatherInput" type="number" class="ps-input" min="0" max="64" value="4" />
-          </div>
-        </div>
-
         <div class="form-row">
-          <label for="maskExpandInput" class="form-label">Mask Expand px (-1 = Auto, 0 = Exact)</label>
-          <input id="maskExpandInput" type="number" class="ps-input" min="-1" max="64" value="-1" />
-        </div>
-
-        <div class="form-row">
-          <label for="edgeBlendSelect" class="form-label">Edge Blend</label>
-          <select id="edgeBlendSelect" class="ps-select">
-            <option value="delta_lab">Delta-LAB Color Calibration</option>
-            <option value="color_match">Color Match</option>
-            <option value="feather">Inward Feather Only</option>
-          </select>
-        </div>
-
-        <div class="form-row">
-          <label for="maskContextSelect" class="form-label">Mask Context</label>
-          <select id="maskContextSelect" class="ps-select">
-            <option value="auto" selected="selected">Auto (Smart)</option>
-            <option value="preserve_scene">Preserve Scene (Large Mask)</option>
-            <option value="gray_hole">Gray Hole (Object Remove)</option>
-          </select>
-        </div>
-
-        <div class="form-row">
-          <label for="draftTierSelect" class="form-label">Draft Quality</label>
-          <select id="draftTierSelect" class="ps-select">
-            <option value="auto" selected="selected">0.5K Fast (Default)</option>
-            <option value="1K">1K Sharp (Large Masks)</option>
-          </select>
-        </div>
-
-        <div class="form-row">
-          <label class="toggle-inline" title="ON: tight smooth transition around mask edge (recommended). OFF: crisp 1px edge strictly on original mask to avoid any softening.">
-            <input type="checkbox" id="smoothEdgeToggle" checked="checked" />
-            <span>Smooth Edge Transition</span>
+          <label class="switch-item switch-item-full" title="Format prompts using Qwen-Image-2.1-Turbo Work-Order style (0 VRAM overhead)">
+            <span class="switch-label">Native Prompt Boost (Qwen 2.1)</span>
+            <span class="pill-switch">
+              <input type="checkbox" id="nativePromptToggle" checked="checked" />
+              <span class="switch-slider"></span>
+            </span>
           </label>
         </div>
 
         <div class="form-row">
-          <label class="toggle-inline" title="Optional Pass 2 tiled diffusion sharpening with seamless LAB + cosine stitching when Zone 3 masks exceed 2K.">
-            <input type="checkbox" id="tiledRefineToggle" />
-            <span>Hi-Res Tiled Refine (&gt;2K)</span>
-          </label>
-        </div>
-
-        <div class="form-row-grid">
-          <label class="toggle-inline">
-            <input type="checkbox" id="grainMatchToggle" checked="checked" />
-            <span>Grain Match</span>
-          </label>
-          <label class="toggle-inline">
-            <input type="checkbox" id="lockAlphaToggle" />
-            <span>Lock Original Alpha</span>
-          </label>
-        </div>
-
-        <div class="form-row">
-          <label class="toggle-inline" title="Format prompts using Qwen-Image-2.1-Turbo Work-Order style (0 VRAM overhead)">
-            <input type="checkbox" id="nativePromptToggle" checked="checked" />
-            <span>Native Prompt Boost (Qwen 2.1)</span>
-          </label>
-        </div>
-
-        <div class="form-row">
-          <label class="toggle-inline" title="Cap render tier to hardware-recommended VRAM ceiling instead of full model 2K">
-            <input type="checkbox" id="vramSafetyCapToggle" />
-            <span>VRAM Safety Cap (Opt-in)</span>
+          <label class="switch-item switch-item-full" title="Cap render tier to hardware-recommended VRAM ceiling instead of full model 2K">
+            <span class="switch-label">VRAM Safety Cap (Opt-in)</span>
+            <span class="pill-switch">
+              <input type="checkbox" id="vramSafetyCapToggle" />
+              <span class="switch-slider"></span>
+            </span>
           </label>
         </div>
 
