@@ -35,6 +35,7 @@
 - [x] Rewrote `README.md` into a concise, scannable guide matching the current architecture, modes, 4-tier resolution, hardware flags, project tree, and setup flow (**PR #23**).
 - [x] Added wide-context draft preview compositing (`build_draft_context_preview`) and a standalone floating/maximizable CEP Modeless preview window (`com.qwen.image.photoshop.preview`) with Before/After, Mask Box overlay, zoom/pan, and direct Apply Final HQ (**PR #24**, `DEC-025`).
 - [x] Added adaptive outward mask expansion (`-1` = Auto `clamp(round(0.025*min(w,h)), 8, 24)` px, capped to retain >= 12 px exterior margin; `0` = exact) with elliptical dilation, C1 smoothstep outward transition halo, `eff_mask`-aware Delta-LAB/grain calibration, CEP `Mask Expand px` control, and non-destructive Photoshop Group Mask sync (**PR #25**, `DEC-026`).
+- [x] Eliminated diagonal-edge seam notch and noise cliff via zero-bias Hermite/same-pixel-halo Delta-LAB calibration, edge-aware Burt & Adelson multi-band Laplacian pyramid blending, and quadrature MAD-matched spatially correlated L+chroma grain (also enabled in wide-context draft previews) (**PR #26**, `DEC-027`).
 
 ## Next Steps
 

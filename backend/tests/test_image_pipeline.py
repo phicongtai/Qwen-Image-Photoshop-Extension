@@ -536,15 +536,15 @@ def test_delta_lab_eliminates_repaint_interior_boundary_seam() -> None:
 
     corrected = calibrate_delta_lab(orig, gen, mask, ring_px=12, strength=1.0)
 
-    # Measure across-seam RGB jump along the left vertical edge (x=64, y=60..196).
-    out_orig = orig[60:196, 58:62, :3].astype(np.float32).mean(axis=(0, 1))
+    # Measure interior recovery against the true natural gradient inside the mask (x=65..69).
+    orig_in = orig[60:196, 65:69, :3].astype(np.float32).mean(axis=(0, 1))
     in_before = gen[60:196, 65:69, :3].astype(np.float32).mean(axis=(0, 1))
     in_after = corrected[60:196, 65:69, :3].astype(np.float32).mean(axis=(0, 1))
 
-    jump_before = float(np.linalg.norm(in_before - out_orig))
-    jump_after = float(np.linalg.norm(in_after - out_orig))
-    assert jump_after < jump_before * 0.25
-    assert jump_after < 1.0
+    err_before = float(np.linalg.norm(in_before - orig_in))
+    err_after = float(np.linalg.norm(in_after - orig_in))
+    assert err_after < err_before * 0.25
+    assert err_after < 0.6
 
 
 def test_delta_lab_preserves_distinct_foreground_object_color() -> None:
@@ -663,3 +663,69 @@ def test_mask_expand_outward_smooth_transition_and_safety_cap(tmp_path: Path) ->
     assert int(out_m[120, 40]) == 0
     assert tuple(int(v) for v in out_r[120, 64]) == (128, 128, 128, 255)
     assert tuple(int(v) for v in out_r[120, 40]) == (80, 90, 100, 255)
+
+
+def test_diagonal_railing_zero_error_invariance_and_multiband_seam() -> None:
+    """Verify Hermite/halo invariance on curved diagonal edges, FG protection, and MAD grain."""
+    h, w = 256, 256
+    yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
+    d_line = yy - 0.7 * xx - 60.0
+    stripe = 40.0 + 180.0 * np.exp(-0.5 * (d_line / 14.0) ** 2)
+    diag = np.zeros((h, w, 4), dtype=np.uint8)
+    diag[:, :, 0] = np.clip(stripe * 0.9, 0, 255)
+    diag[:, :, 1] = np.clip(stripe * 0.95, 0, 255)
+    diag[:, :, 2] = np.clip(stripe * 1.0, 0, 255)
+    diag[:, :, 3] = 255
+    mask = np.zeros((h, w), dtype=np.uint8)
+    mask[40:216, 128:220] = 255
+
+    # Path A (outward halo): exact 0.000 error when gen == orig.
+    out_exp = composite_zero_bleed(
+        diag, diag, mask, feather_px=4, edge_blend=True, grain_match=False, mask_expand_px=12
+    )
+    a_exp = out_exp[:, :, 3:4].astype(np.float32) / 255.0
+    flat_exp = np.round(
+        out_exp[:, :, :3].astype(np.float32) * a_exp
+        + diag[:, :, :3].astype(np.float32) * (1.0 - a_exp)
+    )
+    assert float(np.abs(flat_exp - diag[:, :, :3]).max()) == 0.0
+
+    # Path B (0-px mask Hermite continuation): < 1.0 mean seam error on curved diagonal stripe.
+    out_0 = composite_zero_bleed(
+        diag, diag, mask, feather_px=4, edge_blend=True, grain_match=False, mask_expand_px=0
+    )
+    a_0 = out_0[:, :, 3:4].astype(np.float32) / 255.0
+    flat_0 = out_0[:, :, :3].astype(np.float32) * a_0 + diag[:, :, :3].astype(np.float32) * (1.0 - a_0)
+    mean_seam_err = float(np.abs(flat_0[40:216, 124:140] - diag[40:216, 124:140, :3]).mean())
+    assert mean_seam_err < 1.0
+
+    # Distinct bright-red foreground object on dark-blue sky stays unshifted through full composite.
+    bg = np.full((160, 160, 4), [25, 45, 110, 255], dtype=np.uint8)
+    fg = bg.copy()
+    fg[32:128, 32:128, :3] = [220, 40, 35]
+    fmask = np.zeros((160, 160), dtype=np.uint8)
+    fmask[32:128, 32:128] = 255
+    out_fg = composite_zero_bleed(bg, fg, fmask, feather_px=4, edge_blend=True, grain_match=False)
+    afg = out_fg[:, :, 3:4].astype(np.float32) / 255.0
+    flat_fg = out_fg[:, :, :3].astype(np.float32) * afg + bg[:, :, :3].astype(np.float32) * (1.0 - afg)
+    shift_fg = float(np.linalg.norm(flat_fg[40:120, 40:120].mean(axis=(0, 1)) - np.array([220.0, 40.0, 35.0])))
+    assert shift_fg < 2.0
+
+    # Quadrature MAD grain brings interior noise ratio close to exterior noise.
+    rng = np.random.default_rng(123)
+    noisy_orig = np.full((200, 200, 4), [120, 124, 130, 255], dtype=np.uint8)
+    noise = rng.normal(0.0, 4.0, size=(200, 200))
+    for ch in range(3):
+        noisy_orig[:, :, ch] = np.clip(noisy_orig[:, :, ch] + noise, 0, 255).astype(np.uint8)
+    smooth_gen = np.full((200, 200, 4), [120, 124, 130, 255], dtype=np.uint8)
+    gmask = np.zeros((200, 200), dtype=np.uint8)
+    gmask[48:152, 48:152] = 255
+    matched = match_luminance_grain(noisy_orig, smooth_gen, gmask, ring_px=24, strength=1.0, seed=7)
+    lab_o = cv2.cvtColor(noisy_orig[:, :, :3].astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    lab_m = cv2.cvtColor(matched[:, :, :3].astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    hp_o = lab_o[:, :, 0] - cv2.GaussianBlur(lab_o[:, :, 0], (0, 0), 1.2)
+    hp_m = lab_m[:, :, 0] - cv2.GaussianBlur(lab_m[:, :, 0], (0, 0), 1.2)
+    mad_ext = 1.4826 * float(np.median(np.abs(hp_o[gmask == 0] - np.median(hp_o[gmask == 0]))))
+    mad_int = 1.4826 * float(np.median(np.abs(hp_m[gmask == 255] - np.median(hp_m[gmask == 255]))))
+    ratio = mad_int / max(1e-5, mad_ext)
+    assert 0.80 <= ratio <= 1.20

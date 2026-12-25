@@ -352,25 +352,83 @@ def _masked_gaussian_blur(
     return out
 
 
+def _solve_harmonic_field(
+    seed_map: np.ndarray,
+    weight_map: np.ndarray,
+    scales: tuple[float, ...] = (6.0, 18.0, 54.0, 160.0, 360.0),
+) -> np.ndarray:
+    """Diffuse sparse boundary residuals via a normalized multi-scale Gaussian pyramid."""
+    h, w = weight_map.shape[:2]
+    acc_num = np.zeros((h, w, 3), dtype=np.float32)
+    acc_den = np.zeros((h, w), dtype=np.float32)
+    for idx, sig in enumerate(scales):
+        ds = max(1, int(sig // 6))
+        if ds > 1:
+            sw, sh = max(4, w // ds), max(4, h // ds)
+            r_s = cv2.resize(seed_map, (sw, sh), interpolation=cv2.INTER_AREA)
+            w_s = cv2.resize(weight_map, (sw, sh), interpolation=cv2.INTER_AREA)
+            r_blur = cv2.GaussianBlur(r_s, (0, 0), sigmaX=sig / ds)
+            w_blur = cv2.GaussianBlur(w_s, (0, 0), sigmaX=sig / ds)
+            r_blur = cv2.resize(r_blur, (w, h), interpolation=cv2.INTER_LINEAR)
+            w_blur = cv2.resize(w_blur, (w, h), interpolation=cv2.INTER_LINEAR)
+        else:
+            r_blur = cv2.GaussianBlur(seed_map, (0, 0), sigmaX=sig)
+            w_blur = cv2.GaussianBlur(weight_map, (0, 0), sigmaX=sig)
+        prio = 8.0 ** (len(scales) - 1 - idx)
+        acc_num += r_blur * prio
+        acc_den += w_blur * prio
+
+    field = np.zeros((h, w, 3), dtype=np.float32)
+    ok = acc_den > 1e-7
+    field[ok] = acc_num[ok] / acc_den[ok, None]
+    return field
+
+
+def _compute_masked_grad(
+    img_lab: np.ndarray, valid: np.ndarray, sigma_smooth: float = 1.5
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute central-difference gradients strictly inside `valid` and smooth normalized."""
+    gx = np.zeros_like(img_lab)
+    gy = np.zeros_like(img_lab)
+    vx = valid[:, 2:] & valid[:, :-2]
+    gx[:, 1:-1][vx] = 0.5 * (img_lab[:, 2:][vx] - img_lab[:, :-2][vx])
+    vy = valid[2:, :] & valid[:-2, :]
+    gy[1:-1, :][vy] = 0.5 * (img_lab[2:, :][vy] - img_lab[:-2, :][vy])
+
+    g_ok_x = np.zeros(valid.shape, dtype=bool)
+    g_ok_x[:, 1:-1] = vx
+    g_ok_y = np.zeros(valid.shape, dtype=bool)
+    g_ok_y[1:-1, :] = vy
+    if np.any(g_ok_x):
+        gx = _masked_gaussian_blur(gx, g_ok_x, sigma=sigma_smooth)
+    if np.any(g_ok_y):
+        gy = _masked_gaussian_blur(gy, g_ok_y, sigma=sigma_smooth)
+    return gx, gy
+
+
 def calibrate_delta_lab(
     original_rgba: np.ndarray,
     generated_rgba: np.ndarray,
     mask_alpha: np.ndarray,
     ring_px: int = 12,
     strength: float = 1.0,
+    orig_mask: np.ndarray | None = None,
 ) -> np.ndarray:
     """Correct global and boundary-seam L/a/b color drift in full float32 CIE LAB.
 
     Pass 1 subtracts the median exterior-ring drift measured strictly on opaque pixels
-    where `mask_alpha == 0`, `orig_alpha > 200`, and `gen_alpha > 200` (fixing global
-    non-RePaint color shifts).
+    where `mask_alpha == 0`, `orig_alpha > 200`, and `gen_alpha > 200`.
 
-    Pass 2 computes a one-sided, edge-aware boundary residual across the mask border
-    (comparing smoothed opaque exterior pixels against their nearest interior border
-    pixels) and diffuses it smoothly into the interior via a 5-scale Gaussian pyramid.
-    Distinct foreground objects touching the edge (`deltaE > 35`) are excluded so
-    their intentional colors stay uncontaminated. Fully transparent pixels remain
-    untouched.
+    Pass 2 avoids diagonal-edge offset artifacts via two paths:
+    - When an outward transition halo exists (`(mask_alpha > 0) & (orig_mask == 0)`),
+      samples exact same-pixel (`delta_x = 0, delta_y = 0`) residuals directly inside
+      the halo ring.
+    - When no outward halo exists (`expand == 0`), uses 2nd-order Hermite/Trapezoidal
+      gradient continuation (`orig(n) + 0.5 * (grad_ext(n) + grad_int(b)) . (b - n)`)
+      with adaptive sampling depth (deeper on flat areas, tight on steep edges) to
+      cancel both diagonal slopes and curved highlight peaks.
+    Residuals are CIE76-weighted (`deltaE > 35` zeroed) and diffused via a 5-scale
+    normalized Gaussian pyramid. Fully transparent pixels remain untouched.
     """
     orig = load_rgba(original_rgba)
     gen = load_rgba(generated_rgba)
@@ -398,7 +456,6 @@ def calibrate_delta_lab(
 
     opaque_orig = orig[:, :, 3] > 200
     opaque_gen = gen[:, :, 3] > 200
-    opaque_both = opaque_orig & opaque_gen
 
     # Pass 1: Global exterior-ring median delta (handles non-RePaint global shift).
     work_lab = gen_lab.copy()
@@ -408,7 +465,7 @@ def calibrate_delta_lab(
         delta = np.median(gen_lab[ext_ring] - orig_lab[ext_ring], axis=0)
         work_lab[visible] = work_lab[visible] - (delta * float(strength))
 
-    # Pass 2: One-sided boundary-matched multi-scale harmonic color field.
+    # Pass 2: Zero-bias boundary residual field.
     valid_ext = outside & opaque_orig
     valid_int = inside & opaque_gen
     has_boundary_sides = (
@@ -419,68 +476,100 @@ def calibrate_delta_lab(
         return gen.copy()
 
     if has_boundary_sides:
-        orig_out_smooth = _masked_gaussian_blur(orig_lab, valid_ext, sigma=2.5)
-        work_in_smooth = _masked_gaussian_blur(work_lab, valid_int, sigma=2.5)
+        res_map = np.zeros((h, w, 3), dtype=np.float32)
+        w_map = np.zeros((h, w), dtype=np.float32)
 
-        dist_in = cv2.distanceTransform(
-            inside.astype(np.uint8), distanceType=cv2.DIST_L2, maskSize=5
-        )
-        border_band = valid_int & (dist_in >= 1.0) & (dist_in <= 4.0)
+        halo_ring = np.zeros((h, w), dtype=bool)
+        if orig_mask is not None:
+            orig_m = load_mask(orig_mask, target_size=(w, h))
+            halo_ring = (mask > 0) & (orig_m == 0) & opaque_orig & opaque_gen
 
-        ext_ys, ext_xs = np.where(valid_ext)
-        inv_ext = (~valid_ext).astype(np.uint8)
-        _, labels = cv2.distanceTransformWithLabels(
-            inv_ext,
-            distanceType=cv2.DIST_L2,
-            maskSize=5,
-            labelType=cv2.DIST_LABEL_PIXEL,
-        )
-
-        b_ys, b_xs = np.where(border_band)
-        if len(b_ys) >= 16:
-            nearest_idx = labels[b_ys, b_xs] - 1
-            n_ys = ext_ys[nearest_idx]
-            n_xs = ext_xs[nearest_idx]
-
-            res_b = orig_out_smooth[n_ys, n_xs] - work_in_smooth[b_ys, b_xs]
-            delta_e = np.linalg.norm(res_b, axis=1)
+        if int(np.count_nonzero(halo_ring)) >= 32:
+            # Path A: Exact same-pixel residual inside outward halo (zero diagonal-edge bias).
+            orig_s = cv2.GaussianBlur(orig_lab, (0, 0), sigmaX=2.0)
+            work_s = cv2.GaussianBlur(work_lab, (0, 0), sigmaX=2.0)
+            ys, xs = np.where(halo_ring)
+            res_h = orig_s[ys, xs] - work_s[ys, xs]
+            delta_e = np.linalg.norm(res_h, axis=1)
             weights = np.exp(-0.5 * (delta_e / 16.0) ** 2).astype(np.float32)
             weights[delta_e > 35.0] = 0.0
-
             res_clamped = np.clip(
-                res_b,
+                res_h,
                 np.array([-18.0, -12.0, -12.0], dtype=np.float32),
                 np.array([18.0, 12.0, 12.0], dtype=np.float32),
             )
+            res_map[ys, xs] = res_clamped * weights[:, None]
+            w_map[ys, xs] = weights
+        else:
+            # Path B: 2nd-order Hermite/Trapezoidal gradient continuation for exact 0-px masks.
+            dist_out = cv2.distanceTransform(
+                valid_ext.astype(np.uint8), distanceType=cv2.DIST_L2, maskSize=5
+            )
+            dist_in = cv2.distanceTransform(
+                inside.astype(np.uint8), distanceType=cv2.DIST_L2, maskSize=5
+            )
+            ext_core = valid_ext & (dist_out >= 2.0)
+            if int(np.count_nonzero(ext_core)) < 16:
+                ext_core = valid_ext
 
-            res_map = np.zeros((h, w, 3), dtype=np.float32)
-            w_map = np.zeros((h, w), dtype=np.float32)
-            res_map[b_ys, b_xs] = res_clamped * weights[:, None]
-            w_map[b_ys, b_xs] = weights
+            orig_out_s = _masked_gaussian_blur(orig_lab, valid_ext, sigma=1.0)
+            work_in_s = _masked_gaussian_blur(work_lab, valid_int, sigma=1.0)
 
-            scales = (4.0, 14.0, 48.0, 140.0, 320.0)
-            acc_num = np.zeros((h, w, 3), dtype=np.float32)
-            acc_den = np.zeros((h, w), dtype=np.float32)
-            for idx, sig in enumerate(scales):
-                ds = max(1, int(sig // 6))
-                if ds > 1:
-                    sw, sh = max(4, w // ds), max(4, h // ds)
-                    r_s = cv2.resize(res_map, (sw, sh), interpolation=cv2.INTER_AREA)
-                    w_s = cv2.resize(w_map, (sw, sh), interpolation=cv2.INTER_AREA)
-                    r_blur = cv2.GaussianBlur(r_s, (0, 0), sigmaX=sig / ds)
-                    w_blur = cv2.GaussianBlur(w_s, (0, 0), sigmaX=sig / ds)
-                    r_blur = cv2.resize(r_blur, (w, h), interpolation=cv2.INTER_LINEAR)
-                    w_blur = cv2.resize(w_blur, (w, h), interpolation=cv2.INTER_LINEAR)
-                else:
-                    r_blur = cv2.GaussianBlur(res_map, (0, 0), sigmaX=sig)
-                    w_blur = cv2.GaussianBlur(w_map, (0, 0), sigmaX=sig)
-                prio = 8.0 ** (len(scales) - 1 - idx)
-                acc_num += r_blur * prio
-                acc_den += w_blur * prio
+            gx_ext, gy_ext = _compute_masked_grad(orig_out_s, valid_ext, sigma_smooth=1.5)
+            gx_int, gy_int = _compute_masked_grad(work_in_s, valid_int, sigma_smooth=1.5)
 
-            field = np.zeros((h, w, 3), dtype=np.float32)
-            ok = acc_den > 1e-7
-            field[ok] = acc_num[ok] / acc_den[ok, None]
+            grad_mag_int = np.sqrt(np.sum(gx_int * gx_int + gy_int * gy_int, axis=2))
+            border_band = (
+                valid_int & (dist_in >= 2.0) & (dist_in <= 14.0) & (grad_mag_int < 0.7)
+            ) | (
+                valid_int & (dist_in >= 2.0) & (dist_in <= 4.0) & (grad_mag_int >= 0.7)
+            )
+            if int(np.count_nonzero(border_band)) < 16:
+                border_band = valid_int & (dist_in >= 1.0) & (dist_in <= 5.0)
+
+            ext_ys, ext_xs = np.where(ext_core)
+            _, labels = cv2.distanceTransformWithLabels(
+                (~ext_core).astype(np.uint8),
+                distanceType=cv2.DIST_L2,
+                maskSize=5,
+                labelType=cv2.DIST_LABEL_PIXEL,
+            )
+
+            b_ys, b_xs = np.where(border_band)
+            if len(b_ys) >= 16:
+                nearest_idx = labels[b_ys, b_xs] - 1
+                n_ys = ext_ys[nearest_idx]
+                n_xs = ext_xs[nearest_idx]
+                dx = (b_xs - n_xs).astype(np.float32)
+                dy = (b_ys - n_ys).astype(np.float32)
+
+                pred_orig = (
+                    orig_out_s[n_ys, n_xs]
+                    + 0.5 * (gx_ext[n_ys, n_xs] + gx_int[b_ys, b_xs]) * dx[:, None]
+                    + 0.5 * (gy_ext[n_ys, n_xs] + gy_int[b_ys, b_xs]) * dy[:, None]
+                )
+                res_b = pred_orig - work_in_s[b_ys, b_xs]
+                delta_e = np.linalg.norm(res_b, axis=1)
+                g_diff = (
+                    np.linalg.norm(gx_ext[n_ys, n_xs] - gx_int[b_ys, b_xs], axis=1)
+                    + np.linalg.norm(gy_ext[n_ys, n_xs] - gy_int[b_ys, b_xs], axis=1)
+                )
+                weights = (
+                    np.exp(-0.5 * (delta_e / 16.0) ** 2)
+                    * np.exp(-0.5 * (g_diff / 4.0) ** 2)
+                ).astype(np.float32)
+                weights[delta_e > 35.0] = 0.0
+
+                res_clamped = np.clip(
+                    res_b,
+                    np.array([-18.0, -12.0, -12.0], dtype=np.float32),
+                    np.array([18.0, 12.0, 12.0], dtype=np.float32),
+                )
+                res_map[b_ys, b_xs] = res_clamped * weights[:, None]
+                w_map[b_ys, b_xs] = weights
+
+        if float(w_map.max()) > 0.0:
+            field = _solve_harmonic_field(res_map, w_map)
             work_lab[visible] = work_lab[visible] + field[visible] * float(strength)
 
     work_lab[:, :, 0] = np.clip(work_lab[:, :, 0], 0.0, 100.0)
@@ -497,11 +586,11 @@ def match_luminance_grain(
     original_rgba: np.ndarray,
     generated_rgba: np.ndarray,
     mask_alpha: np.ndarray,
-    ring_px: int = 12,
-    strength: float = 0.6,
+    ring_px: int = 24,
+    strength: float = 1.0,
     seed: int = 0,
 ) -> np.ndarray:
-    """Synthesize subtle luminance grain on visible generated pixels matching exterior noise."""
+    """Synthesize quadrature-matched, spatially correlated L+chroma grain on visible pixels."""
     orig = load_rgba(original_rgba)
     gen = load_rgba(generated_rgba)
     if gen.shape[:2] != orig.shape[:2]:
@@ -511,8 +600,12 @@ def match_luminance_grain(
     if strength <= 0.0:
         return gen.copy()
 
-    ring = _exterior_ring_mask(mask, orig[:, :, 3], gen[:, :, 3], ring_px=ring_px)
-    if int(np.count_nonzero(ring)) < 16:
+    ring_ext = _exterior_ring_mask(mask, orig[:, :, 3], gen[:, :, 3], ring_px=ring_px)
+    if int(np.count_nonzero(ring_ext)) < 16:
+        return gen.copy()
+
+    visible = gen[:, :, 3] > 0
+    if not np.any(visible):
         return gen.copy()
 
     orig_f = orig[:, :, :3].astype(np.float32) / 255.0
@@ -520,35 +613,109 @@ def match_luminance_grain(
     orig_lab = cv2.cvtColor(orig_f, cv2.COLOR_RGB2LAB)
     gen_lab = cv2.cvtColor(gen_f, cv2.COLOR_RGB2LAB)
 
-    orig_l = orig_lab[:, :, 0]
-    gen_l = gen_lab[:, :, 0]
+    orig_hp = orig_lab - cv2.GaussianBlur(orig_lab, (0, 0), sigmaX=1.2)
+    gen_hp = gen_lab - cv2.GaussianBlur(gen_lab, (0, 0), sigmaX=1.2)
 
-    orig_hp = orig_l - cv2.GaussianBlur(orig_l, (0, 0), sigmaX=1.2)
-    gen_hp = gen_l - cv2.GaussianBlur(gen_l, (0, 0), sigmaX=1.2)
+    inside = mask > 0
+    dist_in = cv2.distanceTransform(
+        inside.astype(np.uint8), distanceType=cv2.DIST_L2, maskSize=5
+    )
+    ring_int = (
+        inside
+        & (dist_in >= 4.0)
+        & (dist_in <= float(max(32, ring_px * 2)))
+        & (gen[:, :, 3] > 200)
+    )
+    if int(np.count_nonzero(ring_int)) < 32:
+        ring_int = inside & (gen[:, :, 3] > 200)
 
-    orig_std = float(np.std(orig_hp[ring]))
-    gen_std = float(np.std(gen_hp[ring]))
-    target_noise_std = max(0.0, orig_std - gen_std) * float(strength)
-    target_noise_std = min(target_noise_std, 4.7)
-
-    if target_noise_std < 0.02:
-        return gen.copy()
-
-    visible = gen[:, :, 3] > 0
-    if not np.any(visible):
-        return gen.copy()
+    # Measure lag-1 horizontal autocorrelation on exterior L noise to match demosaic texture.
+    ol_hp = orig_hp[:, :, 0]
+    pair_mask = ring_ext[:, 1:] & ring_ext[:, :-1]
+    r1 = 0.0
+    if int(np.count_nonzero(pair_mask)) >= 32:
+        a = ol_hp[:, :-1][pair_mask]
+        b = ol_hp[:, 1:][pair_mask]
+        denom = float(np.std(a) * np.std(b))
+        if denom > 1e-5:
+            r1 = max(0.0, min(0.50, float(np.mean((a - a.mean()) * (b - b.mean())) / denom)))
 
     rng = np.random.default_rng(seed)
-    noise = rng.normal(loc=0.0, scale=target_noise_std, size=gen_l.shape).astype(np.float32)
-
     out_lab = gen_lab.copy()
-    out_lab[visible, 0] = np.clip(gen_l[visible] + noise[visible], 0.0, 100.0)
+    caps = (5.5, 2.2, 2.2)
+
+    for ch in range(3):
+        o_vals = orig_hp[:, :, ch][ring_ext]
+        orig_std = 1.4826 * float(np.median(np.abs(o_vals - np.median(o_vals))))
+        if int(np.count_nonzero(ring_int)) >= 32:
+            g_vals = gen_hp[:, :, ch][ring_int]
+        else:
+            g_vals = gen_hp[:, :, ch][ring_ext]
+        gen_std = 1.4826 * float(np.median(np.abs(g_vals - np.median(g_vals))))
+
+        var_diff = max(0.0, orig_std * orig_std - gen_std * gen_std)
+        target_hp_std = min(float(np.sqrt(var_diff)) * float(strength), caps[ch])
+        if target_hp_std < 0.03:
+            continue
+
+        noise = rng.normal(loc=0.0, scale=1.0, size=gen_lab.shape[:2]).astype(np.float32)
+        if r1 > 0.05:
+            sig_c = 0.30 + 0.55 * (r1 / 0.50)
+            noise = cv2.GaussianBlur(noise, (3, 3), sigmaX=sig_c)
+        noise_hp = noise - cv2.GaussianBlur(noise, (0, 0), sigmaX=1.2)
+        cur_hp_std = 1.4826 * float(np.median(np.abs(noise_hp - np.median(noise_hp))))
+        if cur_hp_std > 1e-6:
+            noise = noise * (target_hp_std / cur_hp_std)
+        out_lab[visible, ch] = out_lab[visible, ch] + noise[visible]
+
+    out_lab[:, :, 0] = np.clip(out_lab[:, :, 0], 0.0, 100.0)
+    out_lab[:, :, 1] = np.clip(out_lab[:, :, 1], -127.0, 127.0)
+    out_lab[:, :, 2] = np.clip(out_lab[:, :, 2], -127.0, 127.0)
     out_rgb = np.clip(cv2.cvtColor(out_lab, cv2.COLOR_LAB2RGB) * 255.0, 0.0, 255.0)
 
     out = gen.copy()
     out[:, :, :3] = gen[:, :, :3]
     out[visible, :3] = np.round(out_rgb[visible]).astype(np.uint8)
     return out
+
+
+def multiband_laplacian_blend(
+    orig_rgb: np.ndarray,
+    gen_rgb: np.ndarray,
+    mask_f32: np.ndarray,
+    levels: int = 5,
+) -> np.ndarray:
+    """Burt & Adelson multi-band Laplacian pyramid blend in float32 RGB."""
+    h, w = orig_rgb.shape[:2]
+    max_levels = int(np.floor(np.log2(max(4, min(h, w))))) - 2
+    n_levels = max(2, min(levels, max_levels))
+
+    g_orig = [orig_rgb.astype(np.float32)]
+    g_gen = [gen_rgb.astype(np.float32)]
+    g_mask = [np.clip(mask_f32.astype(np.float32), 0.0, 1.0)]
+    for _ in range(n_levels):
+        g_orig.append(cv2.pyrDown(g_orig[-1]))
+        g_gen.append(cv2.pyrDown(g_gen[-1]))
+        g_mask.append(cv2.pyrDown(g_mask[-1]))
+
+    l_orig: list[np.ndarray] = []
+    l_gen: list[np.ndarray] = []
+    for i in range(n_levels):
+        th, tw = g_orig[i].shape[:2]
+        l_orig.append(g_orig[i] - cv2.pyrUp(g_orig[i + 1], dstsize=(tw, th)))
+        l_gen.append(g_gen[i] - cv2.pyrUp(g_gen[i + 1], dstsize=(tw, th)))
+    l_orig.append(g_orig[-1])
+    l_gen.append(g_gen[-1])
+
+    l_blend = [
+        l_gen[i] * g_mask[i][:, :, None] + l_orig[i] * (1.0 - g_mask[i][:, :, None])
+        for i in range(n_levels + 1)
+    ]
+    cur = l_blend[-1]
+    for i in range(n_levels - 1, -1, -1):
+        th, tw = l_blend[i].shape[:2]
+        cur = cv2.pyrUp(cur, dstsize=(tw, th)) + l_blend[i]
+    return np.clip(np.round(cur), 0, 255).astype(np.uint8)
 
 
 _NO_EXPAND_MODES = frozenset(
@@ -690,7 +857,7 @@ def composite_zero_bleed(
     ring_px: int = 12,
     color_match_strength: float = 1.0,
     grain_match: bool = False,
-    grain_strength: float = 0.6,
+    grain_strength: float = 1.0,
     lock_original_alpha: bool = False,
     seed: int = 0,
     mask_expand_px: int = 0,
@@ -699,11 +866,11 @@ def composite_zero_bleed(
 
     Layers:
     1. Exact integer size fit to `(crop_w, crop_h)` (defaults to original crop dimensions).
-    2. Exterior-ring Delta-LAB color/luminance calibration (outside `effective_mask`).
-    3. Optional luminance grain matching (outside `effective_mask`).
-    4. Inward feather (`mask_expand_px == 0`, strict 0-px exterior bleed) or C1 smoothstep
-       outward transition halo (`mask_expand_px > 0`).
-    5. Alpha-safe combination (`ai_alpha * transition_mask`, optionally `* orig_alpha`).
+    2. Exterior-ring / Hermite / same-pixel halo Delta-LAB color calibration.
+    3. Optional quadrature-matched spatially correlated L+chroma grain matching.
+    4. Multi-band Laplacian pyramid blend (opaque scenes with edge_blend) or C1
+       smoothstep inward/outward alpha transition (transparent scenes).
+    5. Alpha-safe combination strictly zeroed outside `effective_mask`.
     """
     orig = load_rgba(original_rgba)
     target_w = orig.shape[1] if crop_w is None else int(crop_w)
@@ -725,6 +892,7 @@ def composite_zero_bleed(
             eff_mask,
             ring_px=ring_px,
             strength=color_match_strength,
+            orig_mask=mask_fit,
         )
 
     if grain_match and grain_strength > 0.0:
@@ -736,6 +904,73 @@ def composite_zero_bleed(
             strength=grain_strength,
             seed=seed,
         )
+
+    opaque_scene = bool(
+        np.all(orig_fit[:, :, 3] > 240) and np.all(working[:, :, 3] > 240)
+    )
+    use_multiband = bool(
+        edge_blend
+        and color_match_strength > 0.0
+        and opaque_scene
+        and not lock_original_alpha
+        and np.any(eff_mask > 0)
+        and np.any(eff_mask == 0)
+    )
+
+    if use_multiband:
+        safe_orig = orig_fit[:, :, :3].copy()
+        safe_orig[mask_fit > 0] = working[mask_fit > 0, :3]
+
+        o_lab = cv2.cvtColor(safe_orig.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+        g_lab = cv2.cvtColor(working[:, :, :3].astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+        halo = (eff_mask > 0) & (mask_fit == 0)
+        if np.any(halo):
+            de_halo = np.linalg.norm(o_lab - g_lab, axis=2)
+            bad_halo = halo & (de_halo > 35.0)
+            safe_orig[bad_halo] = working[bad_halo, :3]
+
+        n_lvl = 5 if int(mask_expand_px) >= 10 else 4
+        mb_rgb = multiband_laplacian_blend(
+            safe_orig, working[:, :, :3], transition_mask, levels=n_lvl
+        )
+
+        # Edge-aware foreground gate: distinct foreground objects keep crisp pure colors & alpha.
+        orig_ext_near = _masked_gaussian_blur(
+            cv2.cvtColor(orig_fit[:, :, :3].astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB),
+            eff_mask == 0,
+            sigma=3.0,
+        )
+        de_near = np.linalg.norm(orig_ext_near - g_lab, axis=2)
+        bg_sim = np.clip((40.0 - de_near) / 15.0, 0.0, 1.0).astype(np.float32)
+        bg_sim = cv2.GaussianBlur(bg_sim, (0, 0), sigmaX=4.0)
+        final_rgb = np.clip(
+            np.round(
+                mb_rgb.astype(np.float32) * bg_sim[:, :, None]
+                + working[:, :, :3].astype(np.float32) * (1.0 - bg_sim[:, :, None])
+            ),
+            0,
+            255,
+        ).astype(np.uint8)
+
+        dist_in = cv2.distanceTransform(
+            (eff_mask > 0).astype(np.uint8), distanceType=cv2.DIST_L2, maskSize=5
+        )
+        aa_w = float(
+            max(2, min(4, int(mask_expand_px) // 3 if int(mask_expand_px) > 0 else max(2, feather_px)))
+        )
+        t_aa = np.clip(dist_in / aa_w, 0.0, 1.0)
+        aa_alpha = (t_aa * t_aa * (3.0 - 2.0 * t_aa)).astype(np.float32)
+        eff_alpha = aa_alpha * bg_sim + transition_mask * (1.0 - bg_sim)
+
+        ai_alpha = working[:, :, 3].astype(np.float32) / 255.0
+        final_alpha_u8 = np.clip(np.round(ai_alpha * eff_alpha * 255.0), 0, 255).astype(np.uint8)
+        final_alpha_u8[eff_mask == 0] = 0
+
+        out = np.zeros((target_h, target_w, 4), dtype=np.uint8)
+        visible = final_alpha_u8 > 0
+        out[visible, :3] = final_rgb[visible]
+        out[:, :, 3] = final_alpha_u8
+        return out
 
     ai_alpha = working[:, :, 3].astype(np.float32) / 255.0
     combined_alpha = ai_alpha * transition_mask
@@ -1058,7 +1293,9 @@ def build_draft_context_preview(
         crop_h=orig_h,
         feather_px=feather_px,
         edge_blend=edge_blend,
-        grain_match=False,
+        grain_match=True,
+        grain_strength=1.0,
+        seed=0,
         mask_expand_px=mask_expand_px,
     )
 

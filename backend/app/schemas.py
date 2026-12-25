@@ -248,7 +248,7 @@ class FinalRequest(BaseModel):
     feather_px: int = Field(default=4, ge=0, le=128)
     mask_expand_px: int | None = Field(default=None, ge=-1, le=64)
     grain_match: bool = False
-    grain_strength: float = Field(default=0.6, ge=0.0, le=2.0)
+    grain_strength: float = Field(default=1.0, ge=0.0, le=2.0)
     color_match_strength: float = Field(default=1.0, ge=0.0, le=2.0)
     ring_px: int = Field(default=12, ge=1, le=128)
     hardware_profile: str | None = None
