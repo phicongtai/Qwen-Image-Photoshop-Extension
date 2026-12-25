@@ -193,7 +193,7 @@
     <section id="qualityAccordion" class="accordion-card">
       <button id="qualityToggleBtn" type="button" class="accordion-header" aria-expanded="false">
         <span class="accordion-title"><span id="qualityChevron" class="chevron">&#9656;</span> Mask &amp; Quality</span>
-        <span id="qualitySummaryPill" class="summary-pill">Auto &bull; 0.5K</span>
+        <span id="qualitySummaryPill" class="summary-pill">Auto &bull; 0.5K &bull; Tiled</span>
       </button>
       <div id="qualityDrawer" class="accordion-body hidden">
         <div class="form-row-grid">
@@ -222,10 +222,10 @@
               <span class="switch-slider"></span>
             </span>
           </label>
-          <label class="switch-item" title="Optional Pass 2 tiled diffusion sharpening with seamless LAB + cosine stitching when Zone 3 masks exceed 2K.">
+          <label class="switch-item" title="Auto-activates Pass 2 tiled diffusion sharpening with seamless LAB + cosine stitching when Zone 3 masks exceed 2K (>= 1.35x upscale).">
             <span class="switch-label">Hi-Res Tiled</span>
             <span class="pill-switch">
-              <input type="checkbox" id="tiledRefineToggle" />
+              <input type="checkbox" id="tiledRefineToggle" checked="checked" />
               <span class="switch-slider"></span>
             </span>
           </label>

@@ -732,7 +732,7 @@ def test_zone3_disjoint_multi_island_renders_native_without_upscale(tmp_path: Pa
 
 
 def test_zone3_contiguous_tiled_refine_runs_pass2_and_stitches(tmp_path: Path) -> None:
-    """Contiguous Zone 3 mask with tiled_refine=True runs Pass 1 -> Upscale -> Pass 2 tiled refine."""
+    """Contiguous Zone 3 mask auto-enables Pass 2 tiled refine by default and allows explicit opt-out."""
     settings = _make_settings(tmp_path)
     runner = MockSDRunner()
     app = create_app(settings=settings, runner=runner, start_ipc=False)
@@ -767,12 +767,12 @@ def test_zone3_contiguous_tiled_refine_runs_pass2_and_stitches(tmp_path: Path) -
 
         runner.generation_calls.clear()
         runner.upscale_calls.clear()
+        # Omit tiled_refine to verify it auto-activates by default when Zone 3 conditions are met.
         r_final = client.post(
             "/jobs/final",
             json={
                 "session_id": draft["session_id"],
                 "seed": draft["candidates"][0]["seed"],
-                "tiled_refine": True,
                 "tiled_refine_strength": 0.35,
                 "edge_blend": False,
                 "mask_expand_px": 0,
@@ -789,3 +789,22 @@ def test_zone3_contiguous_tiled_refine_runs_pass2_and_stitches(tmp_path: Path) -
         assert len(runner.generation_calls) >= 5
         tile_calls = runner.generation_calls[1:]
         assert all(req.strength == 0.35 and req.mask_image is None for req in tile_calls)
+
+        # Explicit opt-out skips Pass 2 tiled refine cleanly.
+        runner.generation_calls.clear()
+        runner.upscale_calls.clear()
+        r_opt_out = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "tiled_refine": False,
+                "edge_blend": False,
+                "mask_expand_px": 0,
+            },
+        )
+        assert r_opt_out.status_code == 200
+        opt_out = r_opt_out.json()
+        assert opt_out["upscaled"] is True
+        assert opt_out["tiled_refined"] is False
+        assert len(runner.generation_calls) == 1

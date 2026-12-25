@@ -273,7 +273,7 @@ class FinalRequest(BaseModel):
     preserve_rgba_override: bool | None = None
     native_prompt_boost: bool | None = None
     mask_context_mode: MaskContextMode | None = None
-    tiled_refine: bool = False
+    tiled_refine: bool = True
     tiled_refine_strength: float = Field(default=0.35, ge=0.1, le=0.65)
 
     @property

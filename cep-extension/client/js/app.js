@@ -1049,7 +1049,7 @@
             smoothEdge: el("smoothEdgeToggle") ? !!el("smoothEdgeToggle").checked : true,
             maskContextMode: el("maskContextSelect") ? (el("maskContextSelect").value || "auto") : "auto",
             draftTier: el("draftTierSelect") ? (el("draftTierSelect").value || "auto") : "auto",
-            tiledRefine: el("tiledRefineToggle") ? !!el("tiledRefineToggle").checked : false,
+            tiledRefine: el("tiledRefineToggle") ? !!el("tiledRefineToggle").checked : true,
             edgeBlend: el("edgeBlendSelect").value || "delta_lab",
             grainMatch: !!el("grainMatchToggle").checked,
             lockOriginalAlpha: !!el("lockAlphaToggle").checked,
