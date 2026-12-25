@@ -111,7 +111,7 @@ class SDRunner:
         if req.strength is not None:
             cmd.extend(["--strength", str(req.strength)])
 
-        enable_vae_tiling = bool(profile.vae_tiling and max(req.width, req.height) > 640)
+        enable_vae_tiling = bool(profile.vae_tiling and max(req.width, req.height) > 1024)
         flags: list[str] = [
             f for f in profile.sd_flags if enable_vae_tiling or f != "--vae-tiling"
         ]
@@ -131,11 +131,16 @@ class SDRunner:
             if enabled and flag not in flags:
                 flags.append(flag)
         if enable_vae_tiling and "--vae-tile-size" not in flags:
-            flags.extend(["--vae-tile-size", "512"])
+            flags.extend(["--vae-tile-size", "1024"])
         cmd.extend(flags)
 
         if profile.prefix_cache_type:
-            cmd.extend(["--model-args", f"qwen_image_2_1_prefix_cache_type={profile.prefix_cache_type}"])
+            is_within_1k = (
+                max(req.width, req.height) <= 1376
+                and (req.width * req.height) <= 1_150_000
+            )
+            effective_cache_type = "f16" if is_within_1k else profile.prefix_cache_type
+            cmd.extend(["--model-args", f"qwen_image_2_1_prefix_cache_type={effective_cache_type}"])
 
         if preset.extra_args:
             cmd.extend(preset.extra_args)

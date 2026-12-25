@@ -40,8 +40,8 @@ def test_build_cli_command_includes_rgba_refs_sigmas_and_profile_flags(tmp_path:
 
     req = GenerationRequest(
         prompt="a ceramic teacup on wooden desk",
-        width=768,
-        height=768,
+        width=1536,
+        height=1536,
         steps=8,
         seed=42,
         ref_images=[tmp_path / "local.png", tmp_path / "overview.png"],
@@ -78,7 +78,7 @@ def test_build_cli_command_includes_rgba_refs_sigmas_and_profile_flags(tmp_path:
     assert "--clip-on-cpu" not in cmd
     assert "--vae-tiling" in cmd
     assert "--vae-tile-size" in cmd
-    assert cmd[cmd.index("--vae-tile-size") + 1] == "512"
+    assert cmd[cmd.index("--vae-tile-size") + 1] == "1024"
     assert "--mmap" in cmd
     assert "--params-backend" in cmd
     assert cmd[cmd.index("--params-backend") + 1] == "disk"
@@ -120,23 +120,44 @@ def test_build_cli_command_uses_draft_sigmas_and_no_double_rgba_wrap(tmp_path: P
     assert "--offload-to-cpu" not in cmd
 
 
-def test_smart_vae_tiling_disabled_at_or_below_640(tmp_path: Path) -> None:
+def test_smart_vae_tiling_and_adaptive_prefix_cache(tmp_path: Path) -> None:
     runner, registry = _make_runner(tmp_path)
     preset = registry.get_model("qwen-image-2.1-turbo-q4km")
     profile = resolve_profile("ultra_low")
-    req = GenerationRequest(
+
+    # 1024x1024 (<= 1024px & <= 1K): no VAE tiling, f16 prefix cache.
+    req_1k_sq = GenerationRequest(
         prompt="studio lamp",
-        width=544,
-        height=480,
+        width=1024,
+        height=1024,
         steps=8,
         seed=5,
         ref_images=[],
-        output_path=tmp_path / "small.png",
-        is_draft=True,
+        output_path=tmp_path / "sq1k.png",
+        is_draft=False,
     )
-    cmd = runner.build_cli_command(req, preset, profile)
-    assert "--vae-tiling" not in cmd
-    assert "--vae-tile-size" not in cmd
+    cmd_sq = runner.build_cli_command(req_1k_sq, preset, profile)
+    assert "--vae-tiling" not in cmd_sq
+    assert "--vae-tile-size" not in cmd_sq
+    assert "qwen_image_2_1_prefix_cache_type=f16" in cmd_sq
+
+    # 640x1376 (max side > 1024px, area <= 1K): 1024px VAE tiling, f16 prefix cache.
+    req_1k_tall = req_1k_sq.model_copy(
+        update={"width": 640, "height": 1376, "output_path": tmp_path / "tall1k.png"}
+    )
+    cmd_tall = runner.build_cli_command(req_1k_tall, preset, profile)
+    assert "--vae-tiling" in cmd_tall
+    assert cmd_tall[cmd_tall.index("--vae-tile-size") + 1] == "1024"
+    assert "qwen_image_2_1_prefix_cache_type=f16" in cmd_tall
+
+    # 992x2048 (> 1K): 1024px VAE tiling, profile prefix cache fallback (q8_0).
+    req_15k = req_1k_sq.model_copy(
+        update={"width": 992, "height": 2048, "output_path": tmp_path / "tall15k.png"}
+    )
+    cmd_15k = runner.build_cli_command(req_15k, preset, profile)
+    assert "--vae-tiling" in cmd_15k
+    assert cmd_15k[cmd_15k.index("--vae-tile-size") + 1] == "1024"
+    assert "qwen_image_2_1_prefix_cache_type=q8_0" in cmd_15k
 
 
 def test_build_upscale_command(tmp_path: Path) -> None:

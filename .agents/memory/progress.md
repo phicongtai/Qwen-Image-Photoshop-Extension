@@ -28,6 +28,7 @@
 - [x] Implemented mask-free **`Create Asset`** mode (**PR #14**, `DEC-018`): dedicated `create_asset` backend pipeline (Text-only & Text + 1..10 explicit refs, default native 32-bit RGBA), 2-tab CEP panel (`Edit / Fill` | `Create Asset`) with 6 asset presets, checkerboard draft/lightbox previews, selectable `0.5K`/`1K`/`1.5K`/`2K` + aspect ratio, centered maskless ExtendScript import (or new doc if none open), unit/integration tests (`48/48 pytest`, `validate_cep` 120/133 IDs), and live smoke verification (`74.6%` transparent Text-only icon, `90.9%` transparent Text+Image sticker).
 - [x] Fixed `qwen3vl` workspace allocation OOM, added zero-VRAM Native Prompt Composer (`native_prompt_boost`), switched CEP startup to strict on-demand launch (`Connect` / Run only), and fixed Docker env/library path + Windows↔Linux path mapping (**PR #17**, `DEC-019`, `52/52 pytest`, `validate_cep` 125/136 IDs, `8/8 packaging`).
 - [x] Fixed `File-IPC request timed out` duplicate GPU job submission (`ontimeout` non-fallback + `GENERATION_TIMEOUT_MS=1800000`), added `SDRunner._gpu_lock`, replaced deprecated `--diffusion-fa` with `--attn-type flash`, fixed stage-aware progress parsing ignoring VAE tile counters, fixed edge-clipped `bbox` planning overshoot, and surfaced `vramWarningBanner` in the main CEP card (**PR #18**, `DEC-020`).
+- [x] Raised smart VAE tiling gate to `> 1024px` with `--vae-tile-size 1024` (eliminating vertical seam on `1.5K`/`2K`) and enabled adaptive `prefix_cache_type=f16` for `<= 1K` renders (**PR #19**, `DEC-021`).
 
 ## Next Steps
 

@@ -125,3 +125,10 @@
   4. Track `sd-cli` stage transitions (`vae_encode` -> `prompt_encode` -> `sampling` -> `vae_decode`) and ignore VAE spatial tile counters (`1/14..14/14`) so the CEP progress bar never jumps to 99% and stalls.
   5. Use canvas-clipped `req.bbox` with `padding=0` for resolution planning when Photoshop provides both `bbox` and `selection_bbox` (still deriving `spatial_hint` from `selection_bbox`), and surface `vramWarningBanner` in the main hero card.
 - **Rationale**: Directly resolves `File-IPC request timed out` and double-process VRAM thrashing observed on `1.5K` (`992x2048`) edits on 4 GB VRAM GPUs while eliminating misleading progress freezes and cutting prompt-encoding overhead.
+
+## DEC-021: 1024px VAE Tiling Gate and Adaptive `f16` Prefix Cache for `<= 1K`
+- **Status**: Accepted
+- **Decision**:
+  1. Raise the smart `--vae-tiling` threshold from `> 640px` to `> 1024px` and increase `--vae-tile-size` from `512` to `1024` in `SDRunner.build_cli_command`.
+  2. Automatically use `qwen_image_2_1_prefix_cache_type=f16` for renders within Tier `0.5K`/`1K` (`max(width, height) <= 1376` and `width * height <= 1_150_000`), falling back to `profile.prefix_cache_type` (`q8_0` on `ultra_low`) above `1K`.
+- **Rationale**: Eliminates the vertical VAE tile seam observed at `x=497` on `992x2048` (`1.5K`) renders caused by splitting the width into two `512px` tiles, while maximizing reference-conditioning precision on `<= 1K` renders without overflowing 4 GB VRAM.
