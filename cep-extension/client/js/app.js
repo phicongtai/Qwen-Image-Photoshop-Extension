@@ -1001,6 +1001,13 @@
         if (isNaN(featherPx) || featherPx < 0) {
             featherPx = 4;
         }
+        var expandNode = el("maskExpandInput");
+        var maskExpandPx = expandNode ? parseInt(expandNode.value, 10) : -1;
+        if (isNaN(maskExpandPx) || maskExpandPx < -1) {
+            maskExpandPx = -1;
+        } else if (maskExpandPx > 64) {
+            maskExpandPx = 64;
+        }
         var seedVal = parseInt(el("seedInput").value, 10);
         if (isNaN(seedVal)) {
             seedVal = -1;
@@ -1016,6 +1023,7 @@
             seedLocked: !!el("seedLockToggle").checked,
             paddingRatio: padPct / 100.0,
             featherPx: featherPx,
+            maskExpandPx: maskExpandPx,
             edgeBlend: el("edgeBlendSelect").value || "delta_lab",
             grainMatch: !!el("grainMatchToggle").checked,
             lockOriginalAlpha: !!el("lockAlphaToggle").checked,
@@ -1507,6 +1515,7 @@
                     draft_steps: adv.draftSteps,
                     final_steps: adv.finalSteps,
                     native_prompt_boost: adv.nativePromptBoost,
+                    mask_expand_px: adv.maskExpandPx,
                     padding_ratio: adv.paddingRatio,
                     seed: adv.seedLocked ? adv.seed : -1
                 };
@@ -1578,6 +1587,7 @@
             lock_original_alpha: adv.lockOriginalAlpha,
             edge_blend: adv.edgeBlend,
             feather_px: adv.featherPx,
+            mask_expand_px: adv.maskExpandPx,
             grain_match: adv.grainMatch,
             final_steps: adv.finalSteps,
             native_prompt_boost: adv.nativePromptBoost,
@@ -1617,11 +1627,13 @@
                     JSON.stringify(state.activeGroupName || "[Qwen Asset] Result") + "," +
                     JSON.stringify(varLabel) + ")";
             } else {
+                var maskExpandOut = Number(res.mask_expand_px || 0);
                 importCall = "$.global.QwenHost.importFinalResult(" +
                     JSON.stringify(finalPath) + "," +
                     JSON.stringify(JSON.stringify(bbox)) + "," +
                     JSON.stringify(state.activeGroupName || "[Qwen AI] Result") + "," +
-                    JSON.stringify(varLabel) + ")";
+                    JSON.stringify(varLabel) + "," +
+                    String(maskExpandOut) + ")";
             }
 
             evalHostJson(importCall, function (impErr, impRes) {

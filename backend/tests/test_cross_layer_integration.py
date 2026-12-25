@@ -207,6 +207,7 @@ def test_cep_http_payload_contract_end_to_end(tmp_path: Path) -> None:
                 "draft_steps": 4,
                 "final_steps": 8,
                 "padding_ratio": 0.35,
+                "mask_expand_px": 0,
                 "seed": 42,
             },
         )
@@ -367,6 +368,7 @@ def test_arbitrary_donut_mask_conditioned_in_draft_and_final_sd_calls(tmp_path: 
                 "local_mask_path": str(mask_path),
                 "global_overview_path": str(overview_path),
                 "num_candidates": 1,
+                "mask_expand_px": 0,
                 "seed": 11,
             },
         )

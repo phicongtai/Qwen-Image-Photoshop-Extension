@@ -33,6 +33,7 @@ from .image_pipeline import (
     load_rgba,
     prepare_global_overview,
     prepare_inpaint_mask_and_init,
+    resolve_mask_expand_px,
     save_rgba,
     wrap_prompt_with_context,
 )
@@ -473,6 +474,7 @@ class BackendService:
             preset = self._get_model_preset(req.model_preset_id)
 
             is_asset_mode = req.mode == "create_asset"
+            effective_mask_expand_px = 0
             if is_asset_mode:
                 asset_w = req.width or req.doc_w
                 asset_h = req.height or req.doc_h
@@ -595,6 +597,17 @@ class BackendService:
                     and resolved_crop.is_file()
                     and resolved_mask.is_file()
                 ):
+                    if effective_preserve_rgba and (
+                        req.mask_expand_px is None or req.mask_expand_px < 0
+                    ):
+                        effective_mask_expand_px = 0
+                    else:
+                        effective_mask_expand_px = resolve_mask_expand_px(
+                            resolved_mask,
+                            req.mask_expand_px,
+                            mode=req.mode,
+                            lock_original_alpha=False,
+                        )
                     draft_init_path, draft_mask_path, draft_masked_ref_path = (
                         prepare_inpaint_mask_and_init(
                             local_crop_path=resolved_crop,
@@ -603,6 +616,7 @@ class BackendService:
                             target_h=res_plan.draft_h,
                             out_dir=session_dir / "conditioning",
                             prefix="draft",
+                            mask_expand_px=effective_mask_expand_px,
                         )
                     )
                     draft_ref_images.append(draft_masked_ref_path)
@@ -748,6 +762,7 @@ class BackendService:
                             draft_rgba=generated_path,
                             feather_px=4,
                             edge_blend=True,
+                            mask_expand_px=effective_mask_expand_px,
                         )
                         ctx_out = drafts_dir / f"draft_{idx}_seed_{seed}_context.png"
                         save_rgba(ctx_comp, ctx_out)
@@ -825,6 +840,7 @@ class BackendService:
                 "upscaler_preset_id": req.upscaler_preset_id
                 or self.settings.default_upscaler_preset,
                 "preserve_rgba": effective_preserve_rgba,
+                "mask_expand_px": effective_mask_expand_px,
                 "spatial_hint": spatial_hint,
                 "plan": res_plan.model_dump(),
                 "context_before_path": str(context_before_path) if context_before_path is not None else None,
@@ -846,6 +862,7 @@ class BackendService:
                 plan=res_plan.model_dump(),
                 spatial_hint=spatial_hint,
                 preserve_rgba=effective_preserve_rgba,
+                mask_expand_px=effective_mask_expand_px,
                 anchor_bbox=anchor_bbox,
                 context_before_path=str(context_before_path) if context_before_path is not None else None,
                 context_mask_rect=context_mask_rect,
@@ -965,6 +982,27 @@ class BackendService:
                 and session_data.get("has_overview_ref", True)
             )
 
+            if is_asset_mode or req.lock_original_alpha or mode in (
+                "text_to_image",
+                "global_edit",
+                "generative_expand",
+            ):
+                effective_mask_expand_px = 0
+            elif (
+                req.mask_expand_px is not None
+                and req.mask_expand_px >= 0
+                and local_mask_path is not None
+                and local_mask_path.is_file()
+            ):
+                effective_mask_expand_px = resolve_mask_expand_px(
+                    local_mask_path,
+                    req.mask_expand_px,
+                    mode=mode,
+                    lock_original_alpha=False,
+                )
+            else:
+                effective_mask_expand_px = int(session_data.get("mask_expand_px", 0) or 0)
+
             final_ref_images: list[Path] = []
             final_init_path: Path | None = None
             final_mask_path: Path | None = None
@@ -981,6 +1019,7 @@ class BackendService:
                         target_h=res_plan.final_h,
                         out_dir=final_dir / "conditioning",
                         prefix=f"final_seed_{req.seed}",
+                        mask_expand_px=effective_mask_expand_px,
                     )
                 )
                 final_ref_images.append(final_masked_ref_path)
@@ -1137,6 +1176,7 @@ class BackendService:
                     grain_strength=req.grain_strength,
                     lock_original_alpha=req.lock_original_alpha,
                     seed=req.seed,
+                    mask_expand_px=effective_mask_expand_px,
                 )
                 composite_applied = True
             else:
@@ -1156,6 +1196,7 @@ class BackendService:
                 anchor_bbox=anchor_bbox,
                 upscaled=upscaled,
                 preserve_rgba=preserve_rgba,
+                mask_expand_px=effective_mask_expand_px,
                 plan=res_plan.model_dump(),
                 composite_applied=composite_applied,
             )

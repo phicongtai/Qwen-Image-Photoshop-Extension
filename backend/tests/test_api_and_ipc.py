@@ -514,3 +514,81 @@ def test_draft_builds_wide_context_previews_and_mask_rect(tmp_path: Path) -> Non
         for cand in data["candidates"]:
             assert cand["context_preview_path"] is not None
             assert Path(cand["context_preview_path"]).is_file()
+
+
+def test_draft_and_final_propagate_auto_mask_expand_px(tmp_path: Path) -> None:
+    """Draft auto-resolves mask_expand_px, saves to session, and propagates to Final."""
+    settings = _make_settings(tmp_path)
+    runner = MockSDRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+
+    # 600x600 crop with 360x360 mask -> min(360,360)*0.025 = 9 px auto expand, 120 px exterior margin.
+    crop_path, mask_path, overview_path = _create_crop_and_mask(tmp_path, 600, 600, transparent=False)
+
+    with TestClient(app) as client:
+        r_draft = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_fill",
+                "prompt": "clean background",
+                "doc_w": 1200,
+                "doc_h": 1200,
+                "bbox": [200, 200, 800, 800],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "global_overview_path": str(overview_path),
+                "num_candidates": 1,
+                "mask_expand_px": -1,
+            },
+        )
+        assert r_draft.status_code == 200
+        draft = r_draft.json()
+        assert draft["mask_expand_px"] == 10
+
+        # Final with auto (-1) reuses session's mask_expand_px = 10.
+        r_final = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "mask_expand_px": -1,
+                "edge_blend": False,
+            },
+        )
+        assert r_final.status_code == 200
+        final = r_final.json()
+        assert final["mask_expand_px"] == 10
+
+        final_arr = np.array(Image.open(final["output_path"]).convert("RGBA"))
+        # Mask starts at x=100; dilated ring extends outward by 10 px -> x=95 must have smooth halo alpha.
+        assert 0 < int(final_arr[300, 95, 3]) < 255
+        # Far outside dilated ring (x=50) must stay strictly zero.
+        assert int(final_arr[300, 50, 3]) == 0
+
+        # Explicit 0 overrides back to strict exact mask.
+        r_exact = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "mask_expand_px": 0,
+                "edge_blend": False,
+            },
+        )
+        assert r_exact.status_code == 200
+        assert r_exact.json()["mask_expand_px"] == 0
+        exact_arr = np.array(Image.open(r_exact.json()["output_path"]).convert("RGBA"))
+        assert int(exact_arr[300, 95, 3]) == 0
+
+        # lock_original_alpha=True forces 0 even when explicit positive value is sent.
+        r_locked = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "mask_expand_px": 16,
+                "lock_original_alpha": True,
+            },
+        )
+        assert r_locked.status_code == 200
+        assert r_locked.json()["mask_expand_px"] == 0

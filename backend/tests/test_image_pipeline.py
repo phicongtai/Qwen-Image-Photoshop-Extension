@@ -20,7 +20,9 @@ from backend.app.image_pipeline import (
     calibrate_delta_lab,
     composite_zero_bleed,
     compute_inward_feather_mask,
+    compute_outward_transition_mask,
     compute_spatial_hint,
+    dilate_mask_outward,
     dilate_rgb_into_transparent,
     exact_fit_rgba,
     has_transparency,
@@ -29,6 +31,7 @@ from backend.app.image_pipeline import (
     normalize_bbox,
     prepare_global_overview,
     prepare_inpaint_mask_and_init,
+    resolve_mask_expand_px,
     wrap_prompt_with_context,
 )
 
@@ -592,3 +595,71 @@ def test_build_draft_context_preview_places_masked_patch_and_preserves_surroundi
     # Interior of mask reflects generated draft patch (mapped to [140+30..140+90, 90+30..90+90]).
     center_rgb = out[150, 200, :3]
     assert center_rgb[0] > 180 and center_rgb[1] < 110 and center_rgb[2] < 80
+
+
+def test_mask_expand_outward_smooth_transition_and_safety_cap(tmp_path: Path) -> None:
+    """Verify auto expand formula, safety cap, mode guards, halo ramp, and native dilation."""
+    h, w = 240, 240
+    mask = np.zeros((h, w), dtype=np.uint8)
+    # 100x100 selection centered -> 2.5% * 100 = 2.5 -> clamped to 8 px; 70 px exterior margin.
+    mask[70:170, 70:170] = 255
+
+    assert resolve_mask_expand_px(mask, None, mode="generative_fill") == 8
+    assert resolve_mask_expand_px(mask, -1, mode="generative_fill") == 8
+    assert resolve_mask_expand_px(mask, 0, mode="generative_fill") == 0
+    assert resolve_mask_expand_px(mask, 20, mode="generative_fill") == 20
+    assert resolve_mask_expand_px(mask, -1, mode="generative_expand") == 0
+    assert resolve_mask_expand_px(mask, -1, mode="global_edit") == 0
+    assert resolve_mask_expand_px(mask, -1, mode="text_to_image") == 0
+    assert resolve_mask_expand_px(mask, -1, mode="create_asset") == 0
+    assert resolve_mask_expand_px(mask, 16, mode="generative_fill", lock_original_alpha=True) == 0
+
+    # Large mask in tight crop must cap expansion to preserve >= 12 px untouched exterior.
+    tight_mask = np.zeros((200, 200), dtype=np.uint8)
+    tight_mask[18:182, 18:182] = 255  # max exterior distance ~25 px -> safe_cap ~13 px
+    capped = resolve_mask_expand_px(tight_mask, 40, mode="generative_fill")
+    assert 0 < capped <= 14
+
+    # Ultra-tight mask (margin < 12 px) caps to 0.
+    full_tight = np.zeros((100, 100), dtype=np.uint8)
+    full_tight[6:94, 6:94] = 255
+    assert resolve_mask_expand_px(full_tight, -1, mode="generative_fill") == 0
+
+    # Outward transition halo: solid inside original, monotonic ramp in ring, 0 outside dilated.
+    expand_px = 12
+    eff_mask, trans = compute_outward_transition_mask(mask, expand_px=expand_px, feather_px=4)
+    assert np.array_equal(eff_mask, dilate_mask_outward(mask, expand_px))
+    assert np.all(trans[mask == 255] == 1.0)
+    assert np.all(trans[eff_mask == 0] == 0.0)
+    # Walk from left outer dilated edge (x=58) inward to original border (x=70) at y=120.
+    ramp = trans[120, 58:71]
+    assert ramp[0] == 0.0 or ramp[0] < 0.05
+    assert ramp[-1] == 1.0
+    assert np.all(np.diff(ramp) >= -1e-6)
+    assert 0.25 < float(ramp[len(ramp) // 2]) < 0.75
+
+    # Composite with expansion paints halo smoothly and keeps 0 alpha outside eff_mask.
+    orig = np.full((h, w, 4), [80, 90, 100, 255], dtype=np.uint8)
+    gen = np.full((h, w, 4), [200, 120, 90, 255], dtype=np.uint8)
+    out = composite_zero_bleed(
+        orig, gen, mask, crop_w=w, crop_h=h, feather_px=4, edge_blend=False, mask_expand_px=expand_px
+    )
+    assert int(out[120, 120, 3]) == 255
+    assert 0 < int(out[120, 64, 3]) < 255
+    assert int(np.count_nonzero(out[eff_mask == 0, 3])) == 0
+    assert int(np.count_nonzero(out[eff_mask == 0, :3])) == 0
+
+    # Conditioning helper dilates both --mask and gray-hole ref consistently.
+    crop_path = tmp_path / "crop.png"
+    mask_path = tmp_path / "mask.png"
+    Image.fromarray(orig, mode="RGBA").save(crop_path)
+    Image.fromarray(mask, mode="L").save(mask_path)
+    _, out_mask_path, out_ref_path = prepare_inpaint_mask_and_init(
+        crop_path, mask_path, w, h, tmp_path / "cond", prefix="exp", mask_expand_px=expand_px
+    )
+    out_m = np.array(Image.open(out_mask_path).convert("L"))
+    out_r = np.array(Image.open(out_ref_path).convert("RGBA"))
+    assert int(out_m[120, 64]) == 255
+    assert int(out_m[120, 40]) == 0
+    assert tuple(int(v) for v in out_r[120, 64]) == (128, 128, 128, 255)
+    assert tuple(int(v) for v in out_r[120, 40]) == (80, 90, 100, 255)

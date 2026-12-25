@@ -1027,13 +1027,17 @@ if (typeof JSON !== "object") {
         return [Math.round(unitToPx(fb[0])), Math.round(unitToPx(fb[1]))];
     }
 
-    function performImportInternal(pngPath, bboxJson, groupName, varLabel) {
+    function performImportInternal(pngPath, bboxJson, groupName, varLabel, maskExpandPx) {
         return withPixelRulers(function () {
             var targetDoc = app.activeDocument;
             var imgFile = new File(pngPath);
             var bbox = (typeof bboxJson === "string") ? JSON.parse(bboxJson) : bboxJson;
             var x1 = bbox && bbox.length >= 2 ? Math.round(Number(bbox[0])) : 0;
             var y1 = bbox && bbox.length >= 2 ? Math.round(Number(bbox[1])) : 0;
+            var expandPx = Math.round(Number(maskExpandPx) || 0);
+            if (expandPx < 0) {
+                expandPx = 0;
+            }
 
             var grpName = groupName ? String(groupName) : "[Qwen AI] Result";
             var group = findLayerGroup(targetDoc, grpName);
@@ -1052,6 +1056,14 @@ if (typeof JSON !== "object") {
                     hadSel = loadStoredSelection(targetDoc);
                 }
                 if (hadSel) {
+                    if (expandPx > 0) {
+                        try {
+                            /* Keep Group Mask slightly wider than smoothstep halo so soft edges never clip. */
+                            targetDoc.selection.expand(new UnitValue(expandPx + 2, "px"));
+                        } catch (expErr) {
+                            /* Proceed with original selection if expand fails. */
+                        }
+                    }
                     try {
                         targetDoc.activeLayer = group;
                         addLayerMaskFromSelection();
@@ -1114,7 +1126,7 @@ if (typeof JSON !== "object") {
         });
     }
 
-    function importFinalResultSafe(pngPath, bboxJson, groupName, varLabel) {
+    function importFinalResultSafe(pngPath, bboxJson, groupName, varLabel, maskExpandPx) {
         try {
             if (!app.documents.length) {
                 return errorJson("No active document");
@@ -1128,11 +1140,12 @@ if (typeof JSON !== "object") {
                 bboxJson: bboxJson,
                 groupName: groupName,
                 varLabel: varLabel,
+                maskExpandPx: maskExpandPx || 0,
                 resultJson: ""
             };
             global.__qwenRunPendingImport = function () {
                 var p = global.__qwenPendingImport;
-                p.resultJson = performImportInternal(p.pngPath, p.bboxJson, p.groupName, p.varLabel);
+                p.resultJson = performImportInternal(p.pngPath, p.bboxJson, p.groupName, p.varLabel, p.maskExpandPx);
             };
             app.activeDocument.suspendHistory("Qwen AI: " + String(varLabel || "Import"), "$.global.__qwenRunPendingImport()");
             var out = global.__qwenPendingImport.resultJson;
