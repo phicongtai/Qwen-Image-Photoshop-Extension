@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import signal
+import sys
 import threading
 import time
 import uuid
@@ -70,6 +71,14 @@ from .sd_runner import GenerationRequest, SDRunner
 logger = logging.getLogger(__name__)
 
 APP_VERSION = "0.2.0"
+
+
+def _log_stage(message: str) -> None:
+    """Print a concise timestamped pipeline stage line to Python stdout."""
+    try:
+        print(f"[{time.strftime('%H:%M:%S')}] [QWEN] {message}", file=sys.stdout, flush=True)
+    except OSError:
+        pass
 
 
 def _resolve_portable_path(raw_path: str | None, settings: AppSettings) -> Path | None:
@@ -476,6 +485,7 @@ class BackendService:
         session_dir = self.settings.work_dir / session_id
         drafts_dir = session_dir / "drafts"
         drafts_dir.mkdir(parents=True, exist_ok=True)
+        draft_started = time.monotonic()
 
         try:
             self._update_job(job_id, status="running", message="Planning draft candidates")
@@ -687,6 +697,12 @@ class BackendService:
 
             seeds = self._allocate_seeds(req.seeds, req.num_candidates)
             total_steps = max(1, len(seeds) * res_plan.draft_steps)
+            _log_stage(
+                f"DRAFT START session={session_id} mode={req.mode} "
+                f"ctx={effective_context_mode or 'none'} "
+                f"crop={res_plan.crop_w}x{res_plan.crop_h} -> draft={res_plan.draft_w}x{res_plan.draft_h} "
+                f"tier={res_plan.tier} candidates={len(seeds)}"
+            )
             self._update_job(
                 job_id,
                 step=0,
@@ -779,6 +795,7 @@ class BackendService:
                         message=f"Draft {_idx + 1}/{len(seeds)}: {msg}",
                     )
 
+                _log_stage(f"DRAFT {idx + 1}/{len(seeds)} seed={seed}")
                 generated_path = Path(
                     self.runner.run_generation(
                         job_id, gen_req, preset, profile, on_progress=_on_progress
@@ -917,6 +934,10 @@ class BackendService:
                 context_mask_rect=context_mask_rect,
                 session_path=str(session_path),
             )
+            _log_stage(
+                f"DRAFT DONE session={session_id} candidates={len(candidates)} "
+                f"elapsed={time.monotonic() - draft_started:.1f}s"
+            )
             self._update_job(
                 job_id,
                 status="completed",
@@ -954,6 +975,7 @@ class BackendService:
         job_id = self._create_job("final", session_id=req.session_id, job_id=req.job_id)
         final_dir = session_dir / "final"
         final_dir.mkdir(parents=True, exist_ok=True)
+        final_started = time.monotonic()
 
         try:
             self._update_job(job_id, status="running", message="Preparing full-quality render")
@@ -1179,6 +1201,12 @@ class BackendService:
                 wrapped_prompt = str(session_data.get("wrapped_prompt") or session_data.get("prompt", ""))
 
             final_steps = req.final_steps or res_plan.final_steps
+            _log_stage(
+                f"FINAL START session={req.session_id} seed={req.seed} "
+                f"tier={res_plan.tier} render={res_plan.final_w}x{res_plan.final_h} "
+                f"upscale={res_plan.needs_upscale} tiled_refine={req.tiled_refine} "
+                f"ctx={effective_context_mode or 'none'}"
+            )
             upscaled = False
             tiled_refined = False
             islands_processed = 1
@@ -1206,6 +1234,9 @@ class BackendService:
                     max_render_dim=max_island_dim,
                 )
                 if islands:
+                    _log_stage(
+                        f"MULTI-ISLAND detected={len(islands)} islands -> rendering native 1:1"
+                    )
                     full_mask_arr = load_mask(local_mask_path, target_size=(chk_w, chk_h))
                     assembled = np.zeros((chk_h, chk_w, 4), dtype=np.uint8)
                     for idx, (ix1, iy1, ix2, iy2) in enumerate(islands):
@@ -1409,6 +1440,9 @@ class BackendService:
                     upscaler = self._get_upscaler_preset(
                         req.upscaler_preset_id or session_data.get("upscaler_preset_id")
                     )
+                    _log_stage(
+                        f"UPSCALE START model={upscaler.id} -> {target_w}x{target_h}"
+                    )
                     self._update_job(
                         job_id,
                         step=final_steps,
@@ -1429,6 +1463,7 @@ class BackendService:
                         temp_dir=final_dir / "upscale_tmp",
                     )
                     upscaled = True
+                    _log_stage(f"UPSCALE DONE -> {target_w}x{target_h}")
 
                     # Optional Pass 2 Hi-Res Tiled Refine for sharper Zone 3 architectural/fine detail.
                     if (
@@ -1445,6 +1480,9 @@ class BackendService:
                             overlap=tile_overlap,
                         )
                         if tiles:
+                            _log_stage(
+                                f"TILED-REFINE START tiles={len(tiles)} overlap={tile_overlap} strength={req.tiled_refine_strength}"
+                            )
                             clean_base = (
                                 strip_negative_prompt_block(prompt_for_ctx)
                                 if effective_native_boost and prompt_for_ctx
@@ -1491,6 +1529,9 @@ class BackendService:
                                     mask_image=None,
                                     strength=req.tiled_refine_strength,
                                 )
+                                _log_stage(
+                                    f"TILED-REFINE {t_idx + 1}/{len(tiles)} box=({tx1},{ty1},{tx2},{ty2}) render={rw}x{rh}"
+                                )
                                 returned_tile = Path(
                                     self.runner.run_generation(job_id, t_req, preset, profile)
                                 )
@@ -1508,6 +1549,7 @@ class BackendService:
                     and local_mask_path is not None
                     and local_mask_path.is_file()
                 ):
+                    _log_stage("COMPOSITE 5-layer zero-bleed blend")
                     self._update_job(
                         job_id,
                         step=final_steps,
@@ -1556,6 +1598,11 @@ class BackendService:
                 smooth_edge=effective_smooth_edge,
                 plan=res_plan.model_dump(),
                 composite_applied=composite_applied,
+            )
+            _log_stage(
+                f"FINAL DONE session={req.session_id} out={int(final_rgba.shape[1])}x{int(final_rgba.shape[0])} "
+                f"upscaled={upscaled} tiled_refined={tiled_refined} islands={islands_processed} "
+                f"elapsed={time.monotonic() - final_started:.1f}s"
             )
             self._update_job(
                 job_id,

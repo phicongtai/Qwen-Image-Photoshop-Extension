@@ -217,3 +217,10 @@
   1. Add `_is_inverted_background_mask(mask)` (`coverage >= 0.45` and `border_ratio >= 0.35`) and skip `calibrate_delta_lab` when `skip_inverted_bg=True` (forwarded from `composite_zero_bleed` and `build_draft_context_preview`, disabled only for `generative_expand`).
   2. Replace the binary `acc_den > 1e-7` cutoff in `_solve_harmonic_field` with smooth Tikhonov-regularized division (`acc_num / (acc_den + 1e-4)`) multiplied by a smooth C∞ Gaussian distance envelope (`decay_sigma=180.0`) from seeded boundary pixels.
 - **Rationale**: On real 21 MP inverted-mask session `d4654e25f43a` (`mask_cov=80.5%`, `border_ratio=91.5%`), the raw model output was spotless, while Pass 2 Delta-LAB extrapolated the isolated red/white foreground subject (`+22..+42 RGB`) out to the `~1440 px` Gaussian support edge and dropped abruptly to `0` at `acc_den <= 1e-7`, causing a curved magenta stain/cliff. The guard and envelope eliminate both root causes mathematically.
+
+## DEC-032: Visible Python Activity Console, Live `sd-cli` Streaming & Elapsed Heartbeat
+- **Status**: Accepted
+- **Decision**:
+  1. Add a **`Show Python Console`** toggle (`showConsoleToggle`, enabled by default, persisted in `localStorage`) in *Engine & Hardware*. On Windows, `BackendLauncher.ensureRunning` launches unbuffered `python -u -m uvicorn` inside a visible titled terminal window via `cmd.exe /c start "Qwen Studio Backend" ...` (falling back to silent `windowsHide: true` when disabled or on non-Windows). Also add `-u` to `scripts/start_backend.bat`.
+  2. Replace newline-only pipe iteration in `SDRunner._run_subprocess` with `_iter_output_lines` splitting on both `\r` and `\n`, stream every `sd-cli` line live to timestamped Python stdout (`_emit_console`), add concise `[QWEN]` pipeline stage logs in `main.py`, and run a 10-second elapsed-time heartbeat thread that updates both stdout and Photoshop's progress text during long Step 1 / prefix-cache builds.
+- **Rationale**: Gives users immediate visual confirmation that Python and `sd-cli` are actively progressing instead of appearing frozen during multi-minute Tier 2K renders on 4 GB VRAM GPUs.

@@ -41,6 +41,7 @@
 - [x] Redesigned CEP panel in Option D **Ghibli Summer Meadow & Clear Sky** theme (**PR #29**, `DEC-030`): removed `Quick`/`Style` chip rows in favor of a single precision **`Clean Background`** pill + live mask pill, reorganized controls into 3 collapsible sections (`Mask & Quality`, `Extra References`, `Engine & Hardware`) with live summary pills and pure-CSS CSXS 6+-safe pill toggle switches.
 - [x] Enabled **Hi-Res Tiled Refine (>2K)** by default (**PR #30**): auto-activates Pass 2 tiled refinement when a contiguous Zone 3 mask exceeds `2K` (`upscale_factor >= 1.35`), with explicit opt-out toggle in `Mask & Quality`.
 - [x] Fixed Delta-LAB magenta stain & curved cutoff cliff on large/inverted background masks (**PR #31**, `DEC-031`): added `_is_inverted_background_mask` guard (`skip_inverted_bg`, off for `generative_expand`) and replaced `_solve_harmonic_field` binary `acc_den > 1e-7` cutoff with Tikhonov-regularized division + smooth Gaussian distance envelope (`decay_sigma=180.0`).
+- [x] Added live Python activity console & step streaming (**PR #32**, `DEC-032`): `Show Python Console` toggle (ON by default, Windows `cmd /c start` + `python -u`), `\r`/`\n`-aware `sd-cli` log streaming, `[QWEN]` stage logs, and 10s elapsed-time heartbeat updating both stdout and Photoshop progress text.
 
 ## Next Steps
 

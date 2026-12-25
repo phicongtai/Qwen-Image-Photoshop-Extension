@@ -36,5 +36,5 @@ echo Project Root : %PROJECT_ROOT%
 echo Python       : %PYTHON_EXE%
 echo Bind Address : !BACKEND_HOST!:!BACKEND_PORT!
 
-"%PYTHON_EXE%" -m uvicorn app.main:app --app-dir "%PROJECT_ROOT%\backend" --host "!BACKEND_HOST!" --port "!BACKEND_PORT!" %*
+"%PYTHON_EXE%" -u -m uvicorn app.main:app --app-dir "%PROJECT_ROOT%\backend" --host "!BACKEND_HOST!" --port "!BACKEND_PORT!" %*
 endlocal

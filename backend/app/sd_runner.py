@@ -5,8 +5,11 @@ from __future__ import annotations
 import gc
 import re
 import subprocess
+import sys
 import threading
+import time
 from collections import deque
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Callable
 
@@ -18,6 +21,40 @@ from .presets import ModelPreset, UpscalerPreset
 
 
 _PROGRESS_RE = re.compile(r"(?:step\s+|[\|\s])(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+
+
+def _emit_console(message: str) -> None:
+    """Print a timestamped live log line to stdout without crashing detached hosts."""
+    try:
+        print(f"[{time.strftime('%H:%M:%S')}] {message}", file=sys.stdout, flush=True)
+    except OSError:
+        pass
+
+
+def _iter_output_lines(stream: object) -> Iterator[str]:
+    """Yield lines delimited by either `\n` or `\r` so progress bars stream live."""
+    read_fn = getattr(stream, "read", None)
+    if callable(read_fn):
+        buf: list[str] = []
+        while True:
+            ch = read_fn(1)
+            if not ch:
+                if buf:
+                    yield "".join(buf)
+                break
+            if ch in ("\r", "\n"):
+                if buf:
+                    yield "".join(buf)
+                    buf.clear()
+            else:
+                buf.append(str(ch))
+        return
+
+    for item in stream:  # type: ignore[union-attr]
+        text = str(item)
+        for part in re.split(r"[\r\n]+", text):
+            if part:
+                yield part
 
 
 class GenerationRequest(BaseModel):
@@ -177,6 +214,8 @@ class SDRunner:
         job_id: str,
         cmd: list[str],
         on_progress: Callable[[int, int, str], None] | None = None,
+        label: str = "sd-cli",
+        heartbeat_sec: float = 10.0,
     ) -> None:
         with self._lock:
             if job_id in self._cancelled:
@@ -185,12 +224,39 @@ class SDRunner:
 
         tail: deque[str] = deque(maxlen=40)
         stage = "init"
+        started = time.monotonic()
+        hb_lock = threading.Lock()
+        last_activity = started
+        last_stage_msg = "Initializing..."
+        stop_hb = threading.Event()
+        returncode = -1
+
+        def _heartbeat() -> None:
+            interval = max(1.0, float(heartbeat_sec))
+            while not stop_hb.wait(interval):
+                now = time.monotonic()
+                with hb_lock:
+                    idle = now - last_activity
+                    cur_stage = stage
+                    cur_msg = last_stage_msg
+                if idle >= interval:
+                    elapsed = int(round(now - started))
+                    _emit_console(f"[{label}] ... working (stage={cur_stage}, elapsed={elapsed}s)")
+                    if on_progress is not None and cur_stage in (
+                        "sampling",
+                        "prompt_encode",
+                        "vae_encode",
+                        "vae_decode",
+                    ):
+                        on_progress(0, 0, f"{cur_msg} ({elapsed}s)")
+
         with self._gpu_lock:
             with self._lock:
                 if job_id in self._cancelled:
                     self._cancelled.discard(job_id)
                     raise RuntimeError(f"Job {job_id!r} was cancelled.")
 
+            _emit_console(f"[{label}] START job={job_id}")
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -205,38 +271,54 @@ class SDRunner:
             if already_cancelled:
                 self._terminate_process(proc)
 
+            hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+            hb_thread.start()
+
             try:
                 if proc.stdout is not None:
-                    for raw_line in proc.stdout:
+                    for raw_line in _iter_output_lines(proc.stdout):
                         line = raw_line.strip()
                         if not line:
                             continue
                         tail.append(line)
+                        _emit_console(f"[{label}] {line}")
+                        with hb_lock:
+                            last_activity = time.monotonic()
                         lower = line.lower()
 
                         if "vae_encode completed" in lower:
                             stage = "prompt_encode"
+                            with hb_lock:
+                                last_stage_msg = "Encoding prompt & vision (Qwen3-VL)..."
                             if on_progress is not None:
-                                on_progress(0, 0, "Encoding prompt & vision (Qwen3-VL)...")
+                                on_progress(0, 0, last_stage_msg)
                             continue
                         if "loading" in lower and "vae" in lower and stage == "init":
                             stage = "vae_encode"
+                            with hb_lock:
+                                last_stage_msg = "VAE encoding inputs..."
                             if on_progress is not None:
-                                on_progress(0, 0, "VAE encoding inputs...")
+                                on_progress(0, 0, last_stage_msg)
                             continue
                         if "encode_prompt completed" in lower:
+                            with hb_lock:
+                                last_stage_msg = "Starting diffusion sampling..."
                             if on_progress is not None:
-                                on_progress(0, 0, "Starting diffusion sampling...")
+                                on_progress(0, 0, last_stage_msg)
                             continue
                         if "sampling started" in lower:
                             stage = "sampling"
+                            with hb_lock:
+                                last_stage_msg = "Diffusion step 1 (building prefix cache...)"
                             if on_progress is not None:
-                                on_progress(0, 0, "Diffusion step 1 (building prefix cache...)")
+                                on_progress(0, 0, last_stage_msg)
                             continue
                         if "sample completed" in lower:
                             stage = "vae_decode"
+                            with hb_lock:
+                                last_stage_msg = "VAE decoding image..."
                             if on_progress is not None:
-                                on_progress(0, 0, "VAE decoding image...")
+                                on_progress(0, 0, last_stage_msg)
                             continue
 
                         if on_progress is not None:
@@ -248,9 +330,18 @@ class SDRunner:
                             if stage == "sampling" or (stage == "init" and "step " in lower):
                                 current = int(match.group(1))
                                 total = int(match.group(2))
-                                on_progress(current, total, f"Diffusion step {current}/{total}")
+                                step_msg = f"Diffusion step {current}/{total}"
+                                with hb_lock:
+                                    last_stage_msg = step_msg
+                                on_progress(current, total, step_msg)
                 returncode = proc.wait()
             finally:
+                stop_hb.set()
+                hb_thread.join(timeout=1.5)
+                elapsed_s = time.monotonic() - started
+                _emit_console(
+                    f"[{label}] DONE job={job_id} exit={returncode} elapsed={elapsed_s:.1f}s"
+                )
                 with self._lock:
                     self._processes.pop(job_id, None)
                     was_cancelled = job_id in self._cancelled
@@ -286,7 +377,8 @@ class SDRunner:
         """Execute a generation job via `sd-cli` and return the output image path."""
         req.output_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = self.build_cli_command(req, preset, profile)
-        self._run_subprocess(job_id, cmd, on_progress=on_progress)
+        label = f"sd-cli {req.width}x{req.height} s={req.seed}"
+        self._run_subprocess(job_id, cmd, on_progress=on_progress, label=label)
         return req.output_path
 
     def run_upscale(
@@ -300,7 +392,7 @@ class SDRunner:
         """Execute a tiled ESRGAN upscale job via `sd-cli` and return the output path."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = self.build_upscale_command(input_path, output_path, upscaler, profile)
-        self._run_subprocess(job_id, cmd)
+        self._run_subprocess(job_id, cmd, label=f"sd-upscale {upscaler.id}")
         return output_path
 
     def cancel(self, job_id: str) -> bool:

@@ -1875,6 +1875,21 @@
             }
             requestPlanPreview();
         };
+        if (el("showConsoleToggle")) {
+            el("showConsoleToggle").onchange = function () {
+                var show = !!el("showConsoleToggle").checked;
+                if (state.launcher && typeof state.launcher.setShowConsole === "function") {
+                    state.launcher.setShowConsole(show);
+                }
+                try {
+                    if (typeof global.localStorage !== "undefined") {
+                        global.localStorage.setItem("qwen_show_console", show ? "1" : "0");
+                    }
+                } catch (lsErr) {
+                    /* Ignore storage errors. */
+                }
+            };
+        }
         el("promptInput").oninput = function () {
             syncCleanBgButton();
             if (!state.running) {
@@ -1969,6 +1984,24 @@
         state.config = global.QwenConfigLoader.loadConfig(state.cs);
         state.ipc = new global.QwenIPCClient(state.config, updateTransportBadge);
         state.launcher = new global.QwenBackendLauncher(state.config, state.ipc);
+
+        var showConsolePref = true;
+        try {
+            if (typeof global.localStorage !== "undefined") {
+                var storedConsole = global.localStorage.getItem("qwen_show_console");
+                if (storedConsole === "0") {
+                    showConsolePref = false;
+                }
+            }
+        } catch (lsErr) {
+            showConsolePref = true;
+        }
+        if (el("showConsoleToggle")) {
+            el("showConsoleToggle").checked = showConsolePref;
+        }
+        if (state.launcher && typeof state.launcher.setShowConsole === "function") {
+            state.launcher.setShowConsole(showConsolePref);
+        }
 
         setText("configSourceLabel", "Config: " + state.config.source);
         el("hardwareProfileSelect").value = state.config.hardwareProfile || "auto";

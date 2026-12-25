@@ -360,3 +360,53 @@ def test_gpu_lock_serializes_concurrent_generations(tmp_path: Path) -> None:
 
     assert not errors
     assert max_active == 1
+
+
+def test_iter_output_lines_handles_cr_progress_and_emits_console(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify `\r`-delimited sd-cli progress bars parse live steps and print to stdout."""
+    import io
+
+    runner, registry = _make_runner(tmp_path)
+    preset = registry.get_model("qwen-image-2.1-turbo-q4km")
+    profile = resolve_profile("ultra_low")
+    req = GenerationRequest(
+        prompt="studio lamp",
+        width=512,
+        height=512,
+        steps=8,
+        seed=9,
+        ref_images=[],
+        output_path=tmp_path / "cr_out.png",
+    )
+
+    stream = io.StringIO(
+        "[I] sampling started: method=euler, steps=8\r"
+        "|===>| 1/8 - 10.0s/it\r"
+        "|====| 2/8 - 9.5s/it\r"
+        "[I] sample completed in 19.5 s\n"
+    )
+    fake_proc = MagicMock()
+    fake_proc.stdout = stream
+    fake_proc.wait.return_value = 0
+    fake_proc.poll.return_value = 0
+
+    events: list[tuple[int, int, str]] = []
+    with patch("backend.app.sd_runner.subprocess.Popen", return_value=fake_proc):
+        runner.run_generation(
+            "job-cr",
+            req,
+            preset,
+            profile,
+            on_progress=lambda cur, tot, msg: events.append((cur, tot, msg)),
+        )
+
+    step_events = [(c, t) for c, t, _ in events if t > 0]
+    assert step_events == [(1, 8), (2, 8)]
+
+    stdout = capsys.readouterr().out
+    assert "[sd-cli 512x512 s=9] START job=job-cr" in stdout
+    assert "[sd-cli 512x512 s=9] |===>| 1/8 - 10.0s/it" in stdout
+    assert "[sd-cli 512x512 s=9] |====| 2/8 - 9.5s/it" in stdout
+    assert "[sd-cli 512x512 s=9] DONE job=job-cr exit=0" in stdout

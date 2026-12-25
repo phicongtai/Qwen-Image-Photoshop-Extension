@@ -8,6 +8,7 @@
         this.childProcess = null;
         this.launchedByPanel = false;
         this.starting = false;
+        this.showConsole = true;
 
         var req = (global.QwenConfigLoader && global.QwenConfigLoader.getNodeRequire)
             ? global.QwenConfigLoader.getNodeRequire()
@@ -34,6 +35,10 @@
             }
         }
     }
+
+    BackendLauncher.prototype.setShowConsole = function (enabled) {
+        this.showConsole = !!enabled;
+    };
 
     BackendLauncher.prototype.resolveLocalBackendEntry = function () {
         if (!this.fs || !this.pathMod || !this.config.projectRoot) {
@@ -134,7 +139,9 @@
             self.starting = true;
             notify("Starting local backend...");
 
-            var args = [
+            var isWin = this.proc && this.proc.platform === "win32";
+            var uvicornArgs = [
+                "-u",
                 "-m",
                 "uvicorn",
                 "app.main:app",
@@ -146,6 +153,14 @@
                 entry.backendDir
             ];
 
+            var spawnCmd = entry.pythonBin;
+            var spawnArgs = uvicornArgs;
+            var useVisibleConsole = !!(isWin && self.showConsole);
+            if (useVisibleConsole) {
+                spawnCmd = "cmd.exe";
+                spawnArgs = ["/c", "start", "Qwen Studio Backend", entry.pythonBin].concat(uvicornArgs);
+            }
+
             var spawnOpts = {
                 cwd: self.config.projectRoot,
                 detached: true,
@@ -154,13 +169,13 @@
             };
 
             try {
-                var child = self.cp.spawn(entry.pythonBin, args, spawnOpts);
-                self.childProcess = child;
+                var child = self.cp.spawn(spawnCmd, spawnArgs, spawnOpts);
+                self.childProcess = useVisibleConsole ? null : child;
                 self.launchedByPanel = true;
                 if (child && typeof child.unref === "function") {
                     child.unref();
                 }
-                if (child && typeof child.on === "function") {
+                if (!useVisibleConsole && child && typeof child.on === "function") {
                     child.on("error", function () {
                         self.starting = false;
                         self.launchedByPanel = false;
