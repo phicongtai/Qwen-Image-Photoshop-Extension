@@ -32,6 +32,7 @@
 - [x] Upgraded `calibrate_delta_lab` and `match_luminance_grain` to float32 CIE LAB with one-sided edge-aware multi-scale harmonic boundary color matching and C1 smoothstep inward feather (**PR #20**, `DEC-022`), cutting real-photo RePaint seam L2 from `4.17` to `0.83` (`0 px` bleed).
 - [x] Fixed detached Windows `/shutdown` via `os._exit(0)` after `ipc_watcher.stop`, added `waitForOffline` verification to `restartLocalBackend`, and added Photoshop `alignImportedColorProfile` pass-through on import (**PR #21**, `DEC-023`).
 - [x] Fixed Photoshop import drift on high-DPI documents (`alignImportedResolution` with `ResampleMethod.NONE`, ActionManager `#Pxl` `moveActiveLayerByPx` + post-move verification pass, pre-group anchoring) and scoped Layer Group names per session (**PR #22**, `DEC-024`).
+- [x] Rewrote `README.md` into a concise, scannable guide matching the current architecture, modes, 4-tier resolution, hardware flags, project tree, and setup flow (**PR #23**).
 
 ## Next Steps
 
