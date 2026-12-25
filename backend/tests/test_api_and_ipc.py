@@ -355,7 +355,10 @@ def test_health_version_and_shutdown_endpoint(tmp_path: Path, monkeypatch: Any) 
     app = create_app(settings=settings, runner=runner, start_ipc=False)
 
     called: list[bool] = []
-    monkeypatch.setattr("backend.app.main._schedule_process_shutdown", lambda: called.append(True))
+    monkeypatch.setattr(
+        "backend.app.main._schedule_process_shutdown",
+        lambda *_args, **_kwargs: called.append(True),
+    )
 
     with TestClient(app) as client:
         r_health = client.get("/health")
@@ -366,6 +369,28 @@ def test_health_version_and_shutdown_endpoint(tmp_path: Path, monkeypatch: Any) 
         assert r_shutdown.status_code == 200
         assert r_shutdown.json()["ok"] is True
         assert called == [True]
+
+
+def test_schedule_process_shutdown_windows_exits_after_callback(monkeypatch: Any) -> None:
+    """Confirm `_schedule_process_shutdown` runs `on_before_exit` and calls `os._exit(0)` on `nt`."""
+    from backend.app.main import _schedule_process_shutdown
+
+    events: list[str] = []
+
+    class _ImmediateTimer:
+        def __init__(self, _interval: float, fn: Any) -> None:
+            self._fn = fn
+            self.daemon = False
+
+        def start(self) -> None:
+            self._fn()
+
+    monkeypatch.setattr("backend.app.main.threading.Timer", _ImmediateTimer)
+    monkeypatch.setattr("backend.app.main.os.name", "nt")
+    monkeypatch.setattr("backend.app.main.os._exit", lambda code: events.append(f"exit:{code}"))
+
+    _schedule_process_shutdown(delay_sec=0.01, on_before_exit=lambda: events.append("cleanup"))
+    assert events == ["cleanup", "exit:0"]
 
 
 def test_generation_runtime_error_returns_structured_json_500(tmp_path: Path) -> None:

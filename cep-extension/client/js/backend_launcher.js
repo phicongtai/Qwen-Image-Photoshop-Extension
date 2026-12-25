@@ -244,15 +244,48 @@
         }
     };
 
+    BackendLauncher.prototype.waitForOffline = function (maxWaitMs, intervalMs, callback) {
+        var self = this;
+        var started = (new Date()).getTime();
+        var done = false;
+
+        function poll() {
+            if (done) {
+                return;
+            }
+            self.ipcClient.checkHealth(function (err) {
+                if (err) {
+                    done = true;
+                    callback(true);
+                    return;
+                }
+                if (((new Date()).getTime() - started) >= maxWaitMs) {
+                    done = true;
+                    callback(false);
+                    return;
+                }
+                setTimeout(poll, intervalMs);
+            });
+        }
+        setTimeout(poll, 350);
+    };
+
     BackendLauncher.prototype.restartLocalBackend = function (onStateChange, callback) {
         var self = this;
         var notify = (typeof onStateChange === "function") ? onStateChange : function () {};
         var done = (typeof callback === "function") ? callback : function () {};
         notify("Restarting...");
         this.stopLocalBackend(function () {
-            setTimeout(function () {
+            self.waitForOffline(4500, 350, function (isOffline) {
+                if (!isOffline) {
+                    done(
+                        new Error("Previous backend did not stop in time; close it manually and click Connect"),
+                        { alreadyRunning: true, launched: false }
+                    );
+                    return;
+                }
                 self.ensureRunning(onStateChange, done);
-            }, 900);
+            });
         });
     };
 

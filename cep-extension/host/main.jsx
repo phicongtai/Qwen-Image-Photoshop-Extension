@@ -876,6 +876,22 @@ if (typeof JSON !== "object") {
         }
     }
 
+    function alignImportedColorProfile(srcDoc, targetDoc) {
+        try {
+            if (
+                targetDoc &&
+                srcDoc &&
+                targetDoc.colorProfileType !== ColorProfile.NONE &&
+                targetDoc.colorProfileName &&
+                srcDoc.colorProfileName !== targetDoc.colorProfileName
+            ) {
+                srcDoc.colorProfileName = targetDoc.colorProfileName;
+            }
+        } catch (err) {
+            /* Ignore if host version or document mode refuses profile assignment. */
+        }
+    }
+
     function performImportInternal(pngPath, bboxJson, groupName, varLabel) {
         return withPixelRulers(function () {
             var targetDoc = app.activeDocument;
@@ -915,6 +931,7 @@ if (typeof JSON !== "object") {
             /* Open result PNG as RGBA document and preserve internal transparent margin offsets. */
             var srcDoc = app.open(imgFile);
             app.activeDocument = srcDoc;
+            alignImportedColorProfile(srcDoc, targetDoc);
             var srcLayer = srcDoc.layers[0];
             if (srcLayer.isBackgroundLayer) {
                 srcLayer.isBackgroundLayer = false;
@@ -1012,6 +1029,7 @@ if (typeof JSON !== "object") {
             /* Never attach a Layer Mask or read selection for mask-free transparent assets. */
             var srcDoc = app.open(imgFile);
             app.activeDocument = srcDoc;
+            alignImportedColorProfile(srcDoc, targetDoc);
             var srcLayer = srcDoc.layers[0];
             if (srcLayer.isBackgroundLayer) {
                 srcLayer.isBackgroundLayer = false;

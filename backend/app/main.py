@@ -116,11 +116,22 @@ def _summarize_runtime_error(exc: Exception) -> str:
     return first_line[:360] if first_line else exc.__class__.__name__
 
 
-def _schedule_process_shutdown(delay_sec: float = 0.25) -> None:
-    """Trigger graceful SIGTERM shutdown shortly after responding to `/shutdown`."""
+def _schedule_process_shutdown(
+    delay_sec: float = 0.25,
+    on_before_exit: Any = None,
+) -> None:
+    """Trigger reliable process shutdown shortly after responding to `/shutdown`."""
     pid = os.getpid()
 
     def _terminate() -> None:
+        if callable(on_before_exit):
+            try:
+                on_before_exit()
+            except Exception:
+                pass
+        if os.name == "nt":
+            os._exit(0)
+            return
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
@@ -1172,7 +1183,8 @@ class BackendService:
             if normalized in ("free_vram", "vram/free"):
                 return 200, self.free_vram().model_dump()
             if normalized == "shutdown":
-                _schedule_process_shutdown()
+                watcher_stop = self.ipc_watcher.stop if self.ipc_watcher is not None else None
+                _schedule_process_shutdown(on_before_exit=watcher_stop)
                 return 200, {"ok": True, "message": "Backend shutting down"}
             # Support REST-style dynamic paths used by the ES5 CEP File-IPC client.
             if normalized.startswith("jobs/"):
@@ -1325,7 +1337,7 @@ def create_app(
 
     @application.post("/shutdown")
     def post_shutdown() -> dict[str, Any]:
-        _schedule_process_shutdown()
+        _schedule_process_shutdown(on_before_exit=ipc_watcher.stop)
         return {"ok": True, "message": "Backend shutting down"}
 
     return application

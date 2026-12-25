@@ -141,3 +141,11 @@
   3. Upgrade `match_luminance_grain` to full `float32` CIE LAB with `np.round` (eliminating `uint8` truncation darkening of `~0.5` RGB across the entire interior).
   4. Upgrade `compute_inward_feather_mask` ramp to C1 smoothstep (`t^2 * (3 - 2t)`) while retaining strict `0.0` exterior clipping.
 - **Rationale**: RePaint preserves exterior pixels (`ext_ring delta ≈ 0`), leaving spatially-varying interior luminance/tint shifts uncorrected under global-only Delta-LAB; Pass 2 + float32 grain eliminate the visible rectangular seam (verified on real production `composite_zero_bleed`: boundary RGB L2 dropped `4.17 -> 0.83` vs natural gradient `0.37`, `0 px` bleed) while leaving distinct foreground objects (`deltaE > 35`) untouched.
+
+## DEC-023: Deterministic Windows `/shutdown`, `waitForOffline` Restart, and ICC Profile Pass-Through
+- **Status**: Accepted
+- **Decision**:
+  1. In `_schedule_process_shutdown`, run `on_before_exit` (`ipc_watcher.stop`) and call `os._exit(0)` on Windows (`os.name == "nt"`), keeping `SIGTERM` on POSIX so detached `uvicorn` backends always release their port immediately.
+  2. Add `BackendLauncher.prototype.waitForOffline(...)` and gate `restartLocalBackend` on confirming the old backend stopped before calling `ensureRunning`; otherwise surface an explicit error rather than silently staying attached to stale code.
+  3. Add `alignImportedColorProfile(srcDoc, targetDoc)` in `cep-extension/host/main.jsx` to assign matching color profile names (without converting RGB values) before `duplicate(targetDoc)` in both Edit/Fill and Create Asset imports.
+- **Rationale**: Prevents stale background backends from surviving **Restart** and serving old pipeline code, and guarantees zero ICC color-space conversion mismatch on AdobeRGB/Display P3/16-bit Photoshop documents.

@@ -30,6 +30,7 @@
 - [x] Fixed `File-IPC request timed out` duplicate GPU job submission (`ontimeout` non-fallback + `GENERATION_TIMEOUT_MS=1800000`), added `SDRunner._gpu_lock`, replaced deprecated `--diffusion-fa` with `--attn-type flash`, fixed stage-aware progress parsing ignoring VAE tile counters, fixed edge-clipped `bbox` planning overshoot, and surfaced `vramWarningBanner` in the main CEP card (**PR #18**, `DEC-020`).
 - [x] Raised smart VAE tiling gate to `> 1024px` with `--vae-tile-size 1024` (eliminating vertical seam on `1.5K`/`2K`) and enabled adaptive `prefix_cache_type=f16` for `<= 1K` renders (**PR #19**, `DEC-021`).
 - [x] Upgraded `calibrate_delta_lab` and `match_luminance_grain` to float32 CIE LAB with one-sided edge-aware multi-scale harmonic boundary color matching and C1 smoothstep inward feather (**PR #20**, `DEC-022`), cutting real-photo RePaint seam L2 from `4.17` to `0.83` (`0 px` bleed).
+- [x] Fixed detached Windows `/shutdown` via `os._exit(0)` after `ipc_watcher.stop`, added `waitForOffline` verification to `restartLocalBackend`, and added Photoshop `alignImportedColorProfile` pass-through on import (**PR #21**, `DEC-023`).
 
 ## Next Steps
 
