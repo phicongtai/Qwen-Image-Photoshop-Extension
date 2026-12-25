@@ -421,3 +421,33 @@ def test_portable_path_mapping_and_workspace_allocation_summary(tmp_path: Path) 
     )
     assert "workspace allocation" in msg
     assert "Low free RAM/virtual memory" in msg
+
+
+def test_edge_clipped_bbox_avoids_double_padding_tier_overshoot(tmp_path: Path) -> None:
+    """When Photoshop provides an already canvas-clipped `bbox`, do not re-pad `selection_bbox`."""
+    settings = _make_settings(tmp_path)
+    runner = MockSDRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+    crop_path, mask_path, overview_path = _create_crop_and_mask(tmp_path, 697, 1526)
+
+    with TestClient(app) as client:
+        res = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_fill",
+                "prompt": "remove stand",
+                "doc_w": 5072,
+                "doc_h": 2853,
+                "bbox": [4375, 0, 5072, 1526],
+                "selection_bbox": [4556, 106, 5072, 1158],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "global_overview_path": str(overview_path),
+                "base_padding_ratio": 0.35,
+            },
+        )
+        assert res.status_code == 200
+        plan = res.json()["plan"]
+        # Clipped crop is 697x1526 (not unclipped padded 877x1788).
+        assert plan["crop_w"] == 697
+        assert plan["crop_h"] == 1526

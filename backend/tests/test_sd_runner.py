@@ -71,7 +71,9 @@ def test_build_cli_command_includes_rgba_refs_sigmas_and_profile_flags(tmp_path:
     assert "-i" in cmd
     assert "--mask" in cmd
     assert "--strength" in cmd and "0.65" in cmd
-    assert "--diffusion-fa" in cmd
+    assert "--attn-type" in cmd
+    assert cmd[cmd.index("--attn-type") + 1] == "flash"
+    assert "--diffusion-fa" not in cmd
     assert "--offload-to-cpu" in cmd
     assert "--clip-on-cpu" not in cmd
     assert "--vae-tiling" in cmd
@@ -217,3 +219,123 @@ def test_cancel_and_free_vram(tmp_path: Path) -> None:
     assert runner.free_vram() is True
     server_proc.terminate.assert_called_once()
     assert runner._server_proc is None
+
+
+def test_stage_aware_progress_ignores_vae_tiles(tmp_path: Path) -> None:
+    runner, registry = _make_runner(tmp_path)
+    preset = registry.get_model("qwen-image-2.1-turbo-q4km")
+    profile = resolve_profile("ultra_low")
+    req = GenerationRequest(
+        prompt="studio lamp",
+        width=992,
+        height=2048,
+        steps=8,
+        seed=42,
+        ref_images=[],
+        output_path=tmp_path / "staged.png",
+    )
+
+    lines = [
+        "[I] loading 98/238 tensors from qwen_image_2.1_vae_bf16.safetensors\n",
+        "|===>                                              |  1/14 - 3.29it/s\n",
+        "|==================================================| 14/14 - 3.29it/s\n",
+        "[I] vae_encode completed in 4.66 s\n",
+        "[I] encode_prompt completed in 10.39 s\n",
+        "[I] sampling started: method=euler, steps=8\n",
+        "|======>                                           | 1/8 - 16.00s/it\n",
+        "|==================================================| 8/8 - 16.00s/it\n",
+        "[I] sample completed in 128.00 s\n",
+        "|===>                                              |  1/14 - 1.10s/it\n",
+        "|==================================================| 14/14 - 1.10s/it\n",
+        "[I] vae_decode completed in 15.80 s\n",
+    ]
+    fake_proc = MagicMock()
+    fake_proc.stdout = iter(lines)
+    fake_proc.wait.return_value = 0
+    fake_proc.poll.return_value = 0
+
+    events: list[tuple[int, int, str]] = []
+    with patch("backend.app.sd_runner.subprocess.Popen", return_value=fake_proc):
+        runner.run_generation(
+            "job-stage",
+            req,
+            preset,
+            profile,
+            on_progress=lambda cur, tot, msg: events.append((cur, tot, msg)),
+        )
+
+    step_events = [(c, t, m) for c, t, m in events if t > 0]
+    assert step_events == [
+        (1, 8, "Diffusion step 1/8"),
+        (8, 8, "Diffusion step 8/8"),
+    ]
+    messages = [m for _, _, m in events]
+    assert "VAE encoding inputs..." in messages
+    assert "Encoding prompt & vision (Qwen3-VL)..." in messages
+    assert "Starting diffusion sampling..." in messages
+    assert "Diffusion step 1 (building prefix cache...)" in messages
+    assert "VAE decoding image..." in messages
+
+
+def test_gpu_lock_serializes_concurrent_generations(tmp_path: Path) -> None:
+    import threading
+    import time
+
+    runner, registry = _make_runner(tmp_path)
+    preset = registry.get_model("qwen-image-2.1-turbo-q4km")
+    profile = resolve_profile("ultra_low")
+    req1 = GenerationRequest(
+        prompt="a",
+        width=512,
+        height=512,
+        steps=4,
+        seed=1,
+        ref_images=[],
+        output_path=tmp_path / "one.png",
+    )
+    req2 = req1.model_copy(update={"seed": 2, "output_path": tmp_path / "two.png"})
+
+    state_lock = threading.Lock()
+    active_count = 0
+    max_active = 0
+
+    def fake_popen(*_args: object, **_kwargs: object) -> MagicMock:
+        nonlocal active_count, max_active
+        with state_lock:
+            active_count += 1
+            if active_count > max_active:
+                max_active = active_count
+
+        proc = MagicMock()
+        proc.stdout = iter(["step 4/4\n"])
+
+        def fake_wait(timeout: float | None = None) -> int:
+            nonlocal active_count
+            _ = timeout
+            time.sleep(0.08)
+            with state_lock:
+                active_count -= 1
+            return 0
+
+        proc.wait.side_effect = fake_wait
+        proc.poll.return_value = 0
+        return proc
+
+    errors: list[Exception] = []
+
+    def worker(job_id: str, req: GenerationRequest) -> None:
+        try:
+            runner.run_generation(job_id, req, preset, profile)
+        except Exception as exc:
+            errors.append(exc)
+
+    with patch("backend.app.sd_runner.subprocess.Popen", side_effect=fake_popen):
+        t1 = threading.Thread(target=worker, args=("job-a", req1))
+        t2 = threading.Thread(target=worker, args=("job-b", req2))
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+
+    assert not errors
+    assert max_active == 1

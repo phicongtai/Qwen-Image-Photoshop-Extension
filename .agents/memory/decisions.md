@@ -115,3 +115,13 @@
   3. Add a zero-VRAM `native_prompt_boost` toggle (default ON) composing Qwen-Image-2.1-Turbo Work-Order prompts (positive constraints tuned for `cfg=1.0`, explicit `<image1>`/`<image2>` roles, official RGBA framing).
   4. Fix Docker runtime packaging (`LD_LIBRARY_PATH=/app/bin/stable-diffusion.cpp`, `ENABLE_VRAM_SAFETY_CAP=false`) and add bidirectional Windows host ↔ Linux container path remapping for `runtime/jobs/`, `runtime/ipc/`, and `models/`.
 - **Rationale**: Prevents `qwen3vl segment 1/1 failed during workspace allocation` OOM errors on 16 GB RAM hosts running Photoshop, respects user control over backend lifecycle, maximizes Turbo prompt fidelity with zero VRAM tax, and makes the optional Docker backend interoperable with Windows Photoshop.
+
+## DEC-020: Timeout Non-Fallback, Single-GPU Lock, `--attn-type flash`, and Stage-Accurate Progress
+- **Status**: Accepted
+- **Decision**:
+  1. Never treat HTTP `xhr.ontimeout` as `isNetworkError=true` in the CEP IPC client (prevents duplicate File-IPC resubmission of long-running jobs while the original `sd-cli` process is still occupying the GPU), and raise generation request timeouts to configurable `GENERATION_TIMEOUT_MS=1800000` (30 min).
+  2. Enforce a single-GPU serialization lock (`SDRunner._gpu_lock`) around every `sd-cli` subprocess invocation so concurrent requests cannot thrash VRAM.
+  3. Replace deprecated `--diffusion-fa` with `--attn-type flash` across all hardware profiles (empirically 2.54x faster `encode_prompt` on `Qwen3-VL` with zero deprecation warnings), keeping `--offload-to-cpu --mmap --params-backend disk --segmented-compute on` and `prefix_cache_type=q8_0` on `ultra_low`.
+  4. Track `sd-cli` stage transitions (`vae_encode` -> `prompt_encode` -> `sampling` -> `vae_decode`) and ignore VAE spatial tile counters (`1/14..14/14`) so the CEP progress bar never jumps to 99% and stalls.
+  5. Use canvas-clipped `req.bbox` with `padding=0` for resolution planning when Photoshop provides both `bbox` and `selection_bbox` (still deriving `spatial_hint` from `selection_bbox`), and surface `vramWarningBanner` in the main hero card.
+- **Rationale**: Directly resolves `File-IPC request timed out` and double-process VRAM thrashing observed on `1.5K` (`992x2048`) edits on 4 GB VRAM GPUs while eliminating misleading progress freezes and cutting prompt-encoding overhead.

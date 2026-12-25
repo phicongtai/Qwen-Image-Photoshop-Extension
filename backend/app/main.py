@@ -189,11 +189,30 @@ class BackendService:
         return preset
 
     @staticmethod
-    def _compute_progress(status: str, step: int, total_steps: int) -> int:
+    def _compute_progress(
+        status: str,
+        step: int,
+        total_steps: int,
+        stage: str = "",
+    ) -> int:
         if status == "completed":
             return 100
+        if status == "queued":
+            return 0
+        if stage == "Encode" and step == 0:
+            return 15
+        if stage == "Prompt" and step == 0:
+            return 22
+        if stage == "Decode":
+            return 90
+        if stage == "Upscale":
+            return 94
+        if stage == "Blend":
+            return 97
         if total_steps > 0:
-            return max(0, min(99, int(round((step / float(total_steps)) * 100.0))))
+            if step <= 0:
+                return 25 if stage == "Diffusion" else 10
+            return max(25, min(88, int(round(25.0 + (step / float(total_steps)) * 60.0))))
         if status == "running":
             return 10
         return 0
@@ -205,10 +224,14 @@ class BackendService:
             return "Upscale"
         if "composite" in lower or "zero-bleed" in lower or "blend" in lower:
             return "Blend"
-        if "decode" in lower:
+        if "vae decoding" in lower or "decode" in lower:
             return "Decode"
-        if "encode" in lower or "plan" in lower or "prepar" in lower:
+        if "prompt" in lower or "qwen3-vl" in lower:
+            return "Prompt"
+        if "vae encoding" in lower or "encode" in lower or "plan" in lower or "prepar" in lower:
             return "Encode"
+        if "diffusion" in lower or "sampling" in lower:
+            return "Diffusion"
         if "export" in lower:
             return "Export"
         if "import" in lower or status == "completed":
@@ -273,7 +296,7 @@ class BackendService:
                 record["error"] = error
             record["stage"] = stage or self._infer_stage(record["status"], record["message"])
             record["progress"] = self._compute_progress(
-                record["status"], record["step"], record["total_steps"]
+                record["status"], record["step"], record["total_steps"], record["stage"]
             )
             record["updated_at"] = time.time()
             snapshot = dict(record)
@@ -474,7 +497,18 @@ class BackendService:
                 selection_bbox_list = (
                     req.selection_bbox.as_list() if req.selection_bbox else None
                 )
-                if req.selection_bbox is not None:
+                plan_padding_ratio = req.base_padding_ratio
+                if (
+                    req.bbox is not None
+                    and req.selection_bbox is not None
+                    and req.bbox.width >= req.selection_bbox.width
+                    and req.bbox.height >= req.selection_bbox.height
+                ):
+                    mask_w = req.bbox.width
+                    mask_h = req.bbox.height
+                    plan_padding_ratio = 0.0
+                    hint_bbox = req.selection_bbox
+                elif req.selection_bbox is not None:
                     mask_w = req.selection_bbox.width
                     mask_h = req.selection_bbox.height
                     hint_bbox = req.selection_bbox
@@ -493,7 +527,7 @@ class BackendService:
                     doc_w=req.doc_w,
                     doc_h=req.doc_h,
                     profile=profile,
-                    base_padding_ratio=req.base_padding_ratio,
+                    base_padding_ratio=plan_padding_ratio,
                     final_steps=req.final_steps or preset.steps,
                     draft_steps=req.draft_steps or preset.draft_steps,
                     vram_safety_cap=self._effective_vram_safety_cap(req.vram_safety_cap),
@@ -623,6 +657,12 @@ class BackendService:
                     _offset: int = base_step,
                     _idx: int = idx,
                 ) -> None:
+                    if step == 0 and _sub_total == 0:
+                        self._update_job(
+                            job_id,
+                            message=f"Draft {_idx + 1}/{len(seeds)}: {msg}",
+                        )
+                        return
                     self._update_job(
                         job_id,
                         step=_offset + max(0, step),
@@ -923,6 +963,9 @@ class BackendService:
             )
 
             def _on_progress(step: int, total: int, msg: str) -> None:
+                if step == 0 and total == 0:
+                    self._update_job(job_id, message=msg)
+                    return
                 self._update_job(
                     job_id,
                     step=max(0, step),

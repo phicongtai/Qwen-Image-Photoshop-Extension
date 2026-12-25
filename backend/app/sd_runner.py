@@ -43,6 +43,7 @@ class SDRunner:
     def __init__(self, settings: AppSettings | None = None) -> None:
         self.settings = settings if settings is not None else get_settings()
         self._lock = threading.Lock()
+        self._gpu_lock = threading.Lock()
         self._processes: dict[str, subprocess.Popen[str]] = {}
         self._cancelled: set[str] = set()
         self._server_proc: subprocess.Popen[str] | None = None
@@ -114,8 +115,13 @@ class SDRunner:
         flags: list[str] = [
             f for f in profile.sd_flags if enable_vae_tiling or f != "--vae-tiling"
         ]
+        if (
+            profile.diffusion_fa
+            and "--attn-type" not in flags
+            and "--diffusion-fa" not in flags
+        ):
+            flags.extend(["--attn-type", "flash"])
         flag_checks = (
-            (profile.diffusion_fa, "--diffusion-fa"),
             (profile.offload_to_cpu, "--offload-to-cpu"),
             (profile.clip_on_cpu, "--clip-on-cpu"),
             (profile.vae_on_cpu, "--vae-on-cpu"),
@@ -167,40 +173,83 @@ class SDRunner:
         cmd: list[str],
         on_progress: Callable[[int, int, str], None] | None = None,
     ) -> None:
-        tail: deque[str] = deque(maxlen=40)
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-            bufsize=1,
-        )
         with self._lock:
-            self._processes[job_id] = proc
-            already_cancelled = job_id in self._cancelled
-
-        if already_cancelled:
-            self._terminate_process(proc)
-
-        try:
-            if proc.stdout is not None:
-                for raw_line in proc.stdout:
-                    line = raw_line.strip()
-                    if not line:
-                        continue
-                    tail.append(line)
-                    if on_progress is not None:
-                        match = _PROGRESS_RE.search(line)
-                        if match:
-                            current = int(match.group(1))
-                            total = int(match.group(2))
-                            on_progress(current, total, line)
-            returncode = proc.wait()
-        finally:
-            with self._lock:
-                self._processes.pop(job_id, None)
-                was_cancelled = job_id in self._cancelled
+            if job_id in self._cancelled:
                 self._cancelled.discard(job_id)
+                raise RuntimeError(f"Job {job_id!r} was cancelled.")
+
+        tail: deque[str] = deque(maxlen=40)
+        stage = "init"
+        with self._gpu_lock:
+            with self._lock:
+                if job_id in self._cancelled:
+                    self._cancelled.discard(job_id)
+                    raise RuntimeError(f"Job {job_id!r} was cancelled.")
+
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            with self._lock:
+                self._processes[job_id] = proc
+                already_cancelled = job_id in self._cancelled
+
+            if already_cancelled:
+                self._terminate_process(proc)
+
+            try:
+                if proc.stdout is not None:
+                    for raw_line in proc.stdout:
+                        line = raw_line.strip()
+                        if not line:
+                            continue
+                        tail.append(line)
+                        lower = line.lower()
+
+                        if "vae_encode completed" in lower:
+                            stage = "prompt_encode"
+                            if on_progress is not None:
+                                on_progress(0, 0, "Encoding prompt & vision (Qwen3-VL)...")
+                            continue
+                        if "loading" in lower and "vae" in lower and stage == "init":
+                            stage = "vae_encode"
+                            if on_progress is not None:
+                                on_progress(0, 0, "VAE encoding inputs...")
+                            continue
+                        if "encode_prompt completed" in lower:
+                            if on_progress is not None:
+                                on_progress(0, 0, "Starting diffusion sampling...")
+                            continue
+                        if "sampling started" in lower:
+                            stage = "sampling"
+                            if on_progress is not None:
+                                on_progress(0, 0, "Diffusion step 1 (building prefix cache...)")
+                            continue
+                        if "sample completed" in lower:
+                            stage = "vae_decode"
+                            if on_progress is not None:
+                                on_progress(0, 0, "VAE decoding image...")
+                            continue
+
+                        if on_progress is not None:
+                            match = _PROGRESS_RE.search(line)
+                            if not match:
+                                continue
+                            if stage in ("vae_encode", "vae_decode"):
+                                continue
+                            if stage == "sampling" or (stage == "init" and "step " in lower):
+                                current = int(match.group(1))
+                                total = int(match.group(2))
+                                on_progress(current, total, f"Diffusion step {current}/{total}")
+                returncode = proc.wait()
+            finally:
+                with self._lock:
+                    self._processes.pop(job_id, None)
+                    was_cancelled = job_id in self._cancelled
+                    self._cancelled.discard(job_id)
 
         if was_cancelled:
             raise RuntimeError(f"Job {job_id!r} was cancelled.")

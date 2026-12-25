@@ -28,7 +28,9 @@ def test_resolve_profile_ultra_low_boundary_and_cpu() -> None:
         assert profile.max_render_dim == 2048
         assert profile.vram_safety_max_dim == 1024
         assert profile.draft_dim == 512
-        assert "--diffusion-fa" in profile.sd_flags
+        assert "--attn-type" in profile.sd_flags
+        assert "flash" in profile.sd_flags
+        assert "--diffusion-fa" not in profile.sd_flags
         assert "--offload-to-cpu" in profile.sd_flags
         assert "--clip-on-cpu" not in profile.sd_flags
         assert "--vae-tiling" in profile.sd_flags
@@ -55,7 +57,9 @@ def test_resolve_profile_mid_tier() -> None:
         assert profile.max_render_dim == 2048
         assert profile.vram_safety_max_dim == 1536
         assert profile.draft_dim == 512
-        assert "--diffusion-fa" in profile.sd_flags
+        assert "--attn-type" in profile.sd_flags
+        assert "flash" in profile.sd_flags
+        assert "--diffusion-fa" not in profile.sd_flags
         assert "--offload-to-cpu" in profile.sd_flags
         assert "--vae-tiling" in profile.sd_flags
         assert "--clip-on-cpu" not in profile.sd_flags
@@ -70,7 +74,9 @@ def test_resolve_profile_high_tier() -> None:
     assert profile.max_render_dim == 2048
     assert profile.vram_safety_max_dim == 2048
     assert profile.draft_dim == 512
-    assert "--diffusion-fa" in profile.sd_flags
+    assert "--attn-type" in profile.sd_flags
+    assert "flash" in profile.sd_flags
+    assert "--diffusion-fa" not in profile.sd_flags
     assert profile.offload_to_cpu is False
     assert profile.clip_on_cpu is False
     assert profile.vae_tiling is False

@@ -209,7 +209,13 @@
         };
 
         xhr.ontimeout = function () {
-            done(new Error("HTTP request timed out"), null, true);
+            done(
+                new Error(
+                    "HTTP request timed out (render exceeded timeout; check backend or increase GENERATION_TIMEOUT_MS)"
+                ),
+                null,
+                false
+            );
         };
 
         xhr.onerror = function () {
@@ -433,13 +439,19 @@
 
     IPCClient.prototype.generateDrafts = function (payload, opts, cb) {
         var reqOpts = opts || {};
+        var genTimeout = this.config.generationTimeoutMs || 1800000;
         reqOpts.cancellable = true;
+        reqOpts.httpTimeoutMs = reqOpts.httpTimeoutMs || genTimeout;
+        reqOpts.timeoutMs = reqOpts.timeoutMs || genTimeout;
         this.request("POST", "/jobs/draft", payload, reqOpts, cb);
     };
 
     IPCClient.prototype.renderFinal = function (payload, opts, cb) {
         var reqOpts = opts || {};
+        var genTimeout = this.config.generationTimeoutMs || 1800000;
         reqOpts.cancellable = true;
+        reqOpts.httpTimeoutMs = reqOpts.httpTimeoutMs || genTimeout;
+        reqOpts.timeoutMs = reqOpts.timeoutMs || genTimeout;
         this.request("POST", "/jobs/final", payload, reqOpts, cb);
     };
 

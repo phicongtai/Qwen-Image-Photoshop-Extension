@@ -8,6 +8,7 @@
     var DEFAULT_WORK_REL = "runtime/jobs";
     var DEFAULT_POLL_INTERVAL_MS = 350;
     var DEFAULT_HTTP_TIMEOUT_MS = 300000;
+    var DEFAULT_GENERATION_TIMEOUT_MS = 1800000;
     var DEFAULT_HEALTH_TIMEOUT_MS = 1800;
 
     function getNodeRequire() {
@@ -219,6 +220,14 @@
             }
         }
 
+        var parsedGenTimeout = parseInt(
+            String(pick(["generationTimeoutMs", "GENERATION_TIMEOUT_MS"], DEFAULT_GENERATION_TIMEOUT_MS)),
+            10
+        );
+        if (isNaN(parsedGenTimeout) || parsedGenTimeout < 30000) {
+            parsedGenTimeout = DEFAULT_GENERATION_TIMEOUT_MS;
+        }
+
         var autoLaunch = parseBoolean(pick(["autoLaunch", "AUTO_LAUNCH_BACKEND"], true), true);
         var hardwareProfile = String(pick(["hardwareProfile", "HARDWARE_PROFILE"], "auto"));
         var defaultModelPreset = String(pick(["defaultModelPreset", "DEFAULT_MODEL_PRESET"], "qwen-image-2.1-turbo-q4km"));
@@ -241,6 +250,7 @@
             defaultUpscalerPreset: defaultUpscalerPreset,
             pollIntervalMs: DEFAULT_POLL_INTERVAL_MS,
             httpTimeoutMs: DEFAULT_HTTP_TIMEOUT_MS,
+            generationTimeoutMs: parsedGenTimeout,
             healthTimeoutMs: DEFAULT_HEALTH_TIMEOUT_MS,
             hasNode: !!(fs && pathMod),
             source: cepCfg ? "cep-config.json" : (Object.keys(envVars).length > 0 ? ".env" : "defaults")

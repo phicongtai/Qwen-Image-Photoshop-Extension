@@ -445,9 +445,9 @@ def test_empty_prompt_auto_remove_and_no_double_padding(tmp_path: Path) -> None:
         )
         assert draft_res.status_code == 200
         plan = draft_res.json()["plan"]
-        # Should pad 1000x1159 ONCE (1700x1970 -> 2K tier, NOT 2890x2660 Zone 3 upscale!).
+        # Uses canvas-clipped bbox 1700x1565 once (no double padding or phantom top-edge overshoot).
         assert plan["crop_w"] == 1700
-        assert plan["crop_h"] == 1970
+        assert plan["crop_h"] == 1565
         assert plan["needs_upscale"] is False
         assert "remove any unwanted objects completely" in runner.calls[0]["prompt"].lower()
 
