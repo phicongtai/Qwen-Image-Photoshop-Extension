@@ -353,12 +353,25 @@ def _masked_gaussian_blur(
     return out
 
 
+def _is_inverted_background_mask(mask: np.ndarray) -> bool:
+    """Return True when a large mask covers the canvas perimeter around an isolated subject."""
+    coverage = float(np.count_nonzero(mask > 0)) / float(max(1, mask.size))
+    if coverage < _LARGE_MASK_COVERAGE_THRESHOLD:
+        return False
+    border = np.concatenate(
+        [mask[0, :] > 0, mask[-1, :] > 0, mask[:, 0] > 0, mask[:, -1] > 0]
+    )
+    border_ratio = float(np.mean(border)) if border.size > 0 else 0.0
+    return border_ratio >= 0.35
+
+
 def _solve_harmonic_field(
     seed_map: np.ndarray,
     weight_map: np.ndarray,
     scales: tuple[float, ...] = (6.0, 18.0, 54.0, 160.0, 360.0),
+    decay_sigma: float = 180.0,
 ) -> np.ndarray:
-    """Diffuse sparse boundary residuals via a normalized multi-scale Gaussian pyramid."""
+    """Diffuse sparse boundary residuals smoothly with zero support-boundary cutoff cliff."""
     h, w = weight_map.shape[:2]
     acc_num = np.zeros((h, w, 3), dtype=np.float32)
     acc_den = np.zeros((h, w), dtype=np.float32)
@@ -379,9 +392,19 @@ def _solve_harmonic_field(
         acc_num += r_blur * prio
         acc_den += w_blur * prio
 
-    field = np.zeros((h, w, 3), dtype=np.float32)
-    ok = acc_den > 1e-7
-    field[ok] = acc_num[ok] / acc_den[ok, None]
+    # Smooth Tikhonov-regularized division eliminates any binary cutoff cliff at kernel support edge.
+    field = acc_num / (acc_den[:, :, None] + 1e-4)
+
+    # Smooth C-infinity distance envelope tapers residuals to zero far from seeded boundaries.
+    has_seed = weight_map > 1e-6
+    if np.any(has_seed) and float(decay_sigma) > 0.0:
+        dist_from_seed = cv2.distanceTransform(
+            (~has_seed).astype(np.uint8), distanceType=cv2.DIST_L2, maskSize=5
+        )
+        envelope = np.exp(-0.5 * (dist_from_seed / float(decay_sigma)) ** 2).astype(np.float32)
+        field = field * envelope[:, :, None]
+    else:
+        field.fill(0.0)
     return field
 
 
@@ -414,6 +437,7 @@ def calibrate_delta_lab(
     ring_px: int = 12,
     strength: float = 1.0,
     orig_mask: np.ndarray | None = None,
+    skip_inverted_bg: bool = True,
 ) -> np.ndarray:
     """Correct global and boundary-seam L/a/b color drift in full float32 CIE LAB.
 
@@ -438,6 +462,9 @@ def calibrate_delta_lab(
     mask = load_mask(mask_alpha, target_size=(orig.shape[1], orig.shape[0]))
 
     if strength <= 0.0:
+        return gen.copy()
+
+    if skip_inverted_bg and _is_inverted_background_mask(mask):
         return gen.copy()
 
     visible = gen[:, :, 3] > 0
@@ -1157,6 +1184,7 @@ def composite_zero_bleed(
     seed: int = 0,
     mask_expand_px: int = 0,
     smooth_edge: bool = True,
+    skip_inverted_bg: bool = True,
 ) -> np.ndarray:
     """Run the 5-layer RGBA composite pipeline returning exact `(crop_h, crop_w, 4)`.
 
@@ -1196,6 +1224,7 @@ def composite_zero_bleed(
             ring_px=ring_px,
             strength=color_match_strength,
             orig_mask=mask_fit,
+            skip_inverted_bg=skip_inverted_bg,
         )
 
     if grain_match and grain_strength > 0.0:
@@ -1581,6 +1610,7 @@ def build_draft_context_preview(
     edge_blend: bool = True,
     mask_expand_px: int = 0,
     smooth_edge: bool = True,
+    skip_inverted_bg: bool = True,
 ) -> np.ndarray:
     """Composite a draft candidate seamlessly onto a wider surrounding context slice.
 
@@ -1608,6 +1638,7 @@ def build_draft_context_preview(
         seed=0,
         mask_expand_px=mask_expand_px,
         smooth_edge=smooth_edge,
+        skip_inverted_bg=skip_inverted_bg,
     )
 
     sx = float(ctx_w) / float(cx2 - cx1)

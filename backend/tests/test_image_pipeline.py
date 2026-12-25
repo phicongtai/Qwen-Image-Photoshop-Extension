@@ -15,6 +15,7 @@ from PIL import Image
 
 from backend.app.image_pipeline import (
     _exterior_ring_mask,
+    _solve_harmonic_field,
     alpha_safe_upscale,
     build_draft_context_preview,
     calibrate_delta_lab,
@@ -880,3 +881,33 @@ def test_compute_tile_grid_and_stitch_refined_tiles_seamless() -> None:
     assert abs(left_l - right_l) < 1.5
     max_col_step = float(np.abs(np.diff(lab_out[:, 360:660, 0].mean(axis=0))).max())
     assert max_col_step < 0.8
+
+
+def test_delta_lab_no_stain_on_inverted_bg_mask_and_no_harmonic_cliff() -> None:
+    """Verify inverted background masks do not bleed subject color and harmonic field has no cliff."""
+    # Part A: dark background with isolated bright red foreground subject; inverted mask covers 80%+ & perimeter.
+    h, w = 400, 600
+    orig = np.full((h, w, 4), [35, 32, 30, 255], dtype=np.uint8)
+    orig[100:340, 220:380, :3] = [210, 40, 50]  # bright red subject
+    gen = np.full((h, w, 4), [35, 32, 30, 255], dtype=np.uint8)
+    mask = np.full((h, w), 255, dtype=np.uint8)
+    mask[100:340, 220:380] = 0  # subject unmasked, entire surrounding bg masked
+
+    out_skipped = calibrate_delta_lab(orig, gen, mask, strength=1.0, skip_inverted_bg=True)
+    assert np.array_equal(out_skipped, gen)
+
+    # When explicitly disabled (e.g. generative_expand outpainting), calibration still runs.
+    out_forced = calibrate_delta_lab(orig, gen, mask, strength=1.0, skip_inverted_bg=False)
+    assert float(np.abs(out_forced.astype(np.float32) - gen.astype(np.float32)).max()) > 0.0
+
+    # Part B: harmonic field on wide 100x2400 strip must taper smoothly with zero cutoff cliff.
+    sh, sw = 100, 2400
+    seed_map = np.zeros((sh, sw, 3), dtype=np.float32)
+    weight_map = np.zeros((sh, sw), dtype=np.float32)
+    seed_map[:, :10, :] = 15.0
+    weight_map[:, :10] = 1.0
+    field = _solve_harmonic_field(seed_map, weight_map, decay_sigma=180.0)
+    profile = field[sh // 2, :, 0]
+    assert float(profile[5]) > 10.0
+    assert float(profile[1200]) < 0.05
+    assert float(np.abs(np.diff(profile)).max()) < 0.3

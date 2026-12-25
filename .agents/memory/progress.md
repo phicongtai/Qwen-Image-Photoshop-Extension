@@ -40,6 +40,7 @@
 - [x] Implemented 5-pillar general large-mask architecture (**PR #28**, `DEC-029`): Scene-Preserving conditioning (`>= 45%` coverage), topology-aware expansion guard + `48 px` cap, automatic disjoint multi-island native 1:1 decomposition, adaptive `0.5K`/`1K` Draft tier + opt-in Pass 2 Hi-Res Tiled Refine with Low-Freq LAB anchoring + 2D Cosine stitching, and `cfg=1.0` negative-prompt stripping.
 - [x] Redesigned CEP panel in Option D **Ghibli Summer Meadow & Clear Sky** theme (**PR #29**, `DEC-030`): removed `Quick`/`Style` chip rows in favor of a single precision **`Clean Background`** pill + live mask pill, reorganized controls into 3 collapsible sections (`Mask & Quality`, `Extra References`, `Engine & Hardware`) with live summary pills and pure-CSS CSXS 6+-safe pill toggle switches.
 - [x] Enabled **Hi-Res Tiled Refine (>2K)** by default (**PR #30**): auto-activates Pass 2 tiled refinement when a contiguous Zone 3 mask exceeds `2K` (`upscale_factor >= 1.35`), with explicit opt-out toggle in `Mask & Quality`.
+- [x] Fixed Delta-LAB magenta stain & curved cutoff cliff on large/inverted background masks (**PR #31**, `DEC-031`): added `_is_inverted_background_mask` guard (`skip_inverted_bg`, off for `generative_expand`) and replaced `_solve_harmonic_field` binary `acc_den > 1e-7` cutoff with Tikhonov-regularized division + smooth Gaussian distance envelope (`decay_sigma=180.0`).
 
 ## Next Steps
 

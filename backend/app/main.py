@@ -804,6 +804,7 @@ class BackendService:
                             edge_blend=True,
                             mask_expand_px=effective_mask_expand_px,
                             smooth_edge=bool(req.smooth_edge),
+                            skip_inverted_bg=(req.mode != "generative_expand"),
                         )
                         ctx_out = drafts_dir / f"draft_{idx}_seed_{seed}_context.png"
                         save_rgba(ctx_comp, ctx_out)
@@ -1334,6 +1335,7 @@ class BackendService:
                             seed=sub_seed,
                             mask_expand_px=sub_eff_exp,
                             smooth_edge=effective_smooth_edge,
+                            skip_inverted_bg=(mode != "generative_expand"),
                         )
                         vis = sub_comp[:, :, 3] > 0
                         dst_slice = assembled[iy1:iy2, ix1:ix2]
@@ -1528,6 +1530,7 @@ class BackendService:
                         seed=req.seed,
                         mask_expand_px=effective_mask_expand_px,
                         smooth_edge=effective_smooth_edge,
+                        skip_inverted_bg=(mode != "generative_expand"),
                     )
                     composite_applied = True
                 else:
