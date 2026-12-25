@@ -149,3 +149,11 @@
   2. Add `BackendLauncher.prototype.waitForOffline(...)` and gate `restartLocalBackend` on confirming the old backend stopped before calling `ensureRunning`; otherwise surface an explicit error rather than silently staying attached to stale code.
   3. Add `alignImportedColorProfile(srcDoc, targetDoc)` in `cep-extension/host/main.jsx` to assign matching color profile names (without converting RGB values) before `duplicate(targetDoc)` in both Edit/Fill and Create Asset imports.
 - **Rationale**: Prevents stale background backends from surviving **Restart** and serving old pipeline code, and guarantees zero ICC color-space conversion mismatch on AdobeRGB/Display P3/16-bit Photoshop documents.
+
+## DEC-024: DPI-Safe ActionManager `#Pxl` Anchoring and Per-Session Layer Groups
+- **Status**: Accepted
+- **Decision**:
+  1. Align opened result PNG DPI metadata to `targetDoc.resolution` using `ResampleMethod.NONE` before measuring `padLeft`/`padTop` and duplicating into `targetDoc` (`alignImportedResolution`).
+  2. Replace `layer.translate(new UnitValue(..., "px"))` with Photoshop ActionManager `move` using explicit `#Pxl` unit doubles (`moveActiveLayerByPx`) plus a post-move bounds verification pass (`anchorLayerExactPx`), executed **before** placing the layer inside the masked Layer Group.
+  3. Scope `state.activeGroupName` with a 4-char session suffix (`[xxxx]`) and reset variation counters on each new draft session so new selections never inherit an older Layer Group mask.
+- **Rationale**: Fixes Photoshop import drift on high-DPI documents (e.g. 300 PPI vs 72 PPI `UnitValue("px")` scaling) and prevents new Edit/Fill results from being clipped by a previous session's group mask.

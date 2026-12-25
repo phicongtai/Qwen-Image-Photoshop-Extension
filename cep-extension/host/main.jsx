@@ -892,6 +892,69 @@ if (typeof JSON !== "object") {
         }
     }
 
+    function alignImportedResolution(srcDoc, targetDoc) {
+        try {
+            if (
+                targetDoc &&
+                srcDoc &&
+                targetDoc.resolution &&
+                srcDoc.resolution &&
+                Math.abs(Number(srcDoc.resolution) - Number(targetDoc.resolution)) > 0.01
+            ) {
+                /* Match DPI metadata with zero pixel resampling so bounds align identically. */
+                srcDoc.resizeImage(null, null, Number(targetDoc.resolution), ResampleMethod.NONE);
+            }
+        } catch (err) {
+            /* Ignore if host version refuses metadata-only resolution alignment. */
+        }
+    }
+
+    function moveActiveLayerByPx(dx, dy) {
+        var ix = Math.round(Number(dx));
+        var iy = Math.round(Number(dy));
+        if (ix === 0 && iy === 0) {
+            return;
+        }
+        try {
+            var desc = new ActionDescriptor();
+            var ref = new ActionReference();
+            ref.putEnumerated(cTID("Lyr "), cTID("Ordn"), cTID("Trgt"));
+            desc.putReference(cTID("null"), ref);
+            var offset = new ActionDescriptor();
+            offset.putUnitDouble(cTID("Hrzn"), cTID("#Pxl"), ix);
+            offset.putUnitDouble(cTID("Vrtc"), cTID("#Pxl"), iy);
+            desc.putObject(cTID("T   "), cTID("Ofst"), offset);
+            executeAction(cTID("move"), desc, DialogModes.NO);
+        } catch (err) {
+            app.activeDocument.activeLayer.translate(ix, iy);
+        }
+    }
+
+    function anchorLayerExactPx(doc, layer, targetX, targetY) {
+        var tx = Math.round(Number(targetX));
+        var ty = Math.round(Number(targetY));
+        doc.activeLayer = layer;
+        var lb = layer.bounds;
+        var curX = Math.round(unitToPx(lb[0]));
+        var curY = Math.round(unitToPx(lb[1]));
+        var dx = tx - curX;
+        var dy = ty - curY;
+        if (dx !== 0 || dy !== 0) {
+            moveActiveLayerByPx(dx, dy);
+        }
+        /* Post-move verification pass guarantees 0px drift across Photoshop versions and DPIs. */
+        var lb2 = layer.bounds;
+        var curX2 = Math.round(unitToPx(lb2[0]));
+        var curY2 = Math.round(unitToPx(lb2[1]));
+        var dx2 = tx - curX2;
+        var dy2 = ty - curY2;
+        if (dx2 !== 0 || dy2 !== 0) {
+            moveActiveLayerByPx(dx2, dy2);
+        }
+        var fb = layer.bounds;
+        return [Math.round(unitToPx(fb[0])), Math.round(unitToPx(fb[1]))];
+    }
+
     function performImportInternal(pngPath, bboxJson, groupName, varLabel) {
         return withPixelRulers(function () {
             var targetDoc = app.activeDocument;
@@ -932,6 +995,7 @@ if (typeof JSON !== "object") {
             var srcDoc = app.open(imgFile);
             app.activeDocument = srcDoc;
             alignImportedColorProfile(srcDoc, targetDoc);
+            alignImportedResolution(srcDoc, targetDoc);
             var srcLayer = srcDoc.layers[0];
             if (srcLayer.isBackgroundLayer) {
                 srcLayer.isBackgroundLayer = false;
@@ -943,17 +1007,9 @@ if (typeof JSON !== "object") {
             srcDoc.close(SaveOptions.DONOTSAVECHANGES);
 
             app.activeDocument = targetDoc;
+            /* Anchor at exact document pixel coordinates BEFORE moving into the masked group. */
+            var finalPos = anchorLayerExactPx(targetDoc, newLayer, x1 + padLeft, y1 + padTop);
             newLayer.move(group, ElementPlacement.INSIDE);
-
-            /* Integer top-left coordinate anchoring (0px drift even with transparent margins). */
-            var lb = newLayer.bounds;
-            var curX = Math.round(unitToPx(lb[0]));
-            var curY = Math.round(unitToPx(lb[1]));
-            var dx = (x1 + padLeft) - curX;
-            var dy = (y1 + padTop) - curY;
-            if (dx !== 0 || dy !== 0) {
-                newLayer.translate(new UnitValue(dx, "px"), new UnitValue(dy, "px"));
-            }
 
             /* Hide sibling variations and label the new variation clearly. */
             var count = group.artLayers.length;
@@ -980,6 +1036,7 @@ if (typeof JSON !== "object") {
                 activeIndex: activeIdx,
                 totalVariations: group.artLayers.length,
                 anchor: [x1, y1],
+                finalBounds: finalPos,
                 hasGroupMask: hasLayerMask(group)
             });
         });
@@ -1030,6 +1087,7 @@ if (typeof JSON !== "object") {
             var srcDoc = app.open(imgFile);
             app.activeDocument = srcDoc;
             alignImportedColorProfile(srcDoc, targetDoc);
+            alignImportedResolution(srcDoc, targetDoc);
             var srcLayer = srcDoc.layers[0];
             if (srcLayer.isBackgroundLayer) {
                 srcLayer.isBackgroundLayer = false;
@@ -1038,25 +1096,16 @@ if (typeof JSON !== "object") {
             srcDoc.close(SaveOptions.DONOTSAVECHANGES);
 
             app.activeDocument = targetDoc;
-            newLayer.move(group, ElementPlacement.INSIDE);
-
-            /* Center the imported RGBA asset on the active document canvas. */
+            /* Center the imported RGBA asset on the active document canvas with exact #Pxl move. */
             var docW = Math.round(unitToPx(targetDoc.width));
             var docH = Math.round(unitToPx(targetDoc.height));
             var lb = newLayer.bounds;
-            var lx1 = unitToPx(lb[0]);
-            var ly1 = unitToPx(lb[1]);
-            var lx2 = unitToPx(lb[2]);
-            var ly2 = unitToPx(lb[3]);
-            var layerW = lx2 - lx1;
-            var layerH = ly2 - ly1;
+            var layerW = unitToPx(lb[2]) - unitToPx(lb[0]);
+            var layerH = unitToPx(lb[3]) - unitToPx(lb[1]);
             var tx = Math.round((docW - layerW) / 2);
             var ty = Math.round((docH - layerH) / 2);
-            var dx = tx - Math.round(lx1);
-            var dy = ty - Math.round(ly1);
-            if (dx !== 0 || dy !== 0) {
-                newLayer.translate(new UnitValue(dx, "px"), new UnitValue(dy, "px"));
-            }
+            anchorLayerExactPx(targetDoc, newLayer, tx, ty);
+            newLayer.move(group, ElementPlacement.INSIDE);
 
             var count = group.artLayers.length;
             var label = varLabel ? String(varLabel) : ("Asset " + String(count));

@@ -1320,8 +1320,13 @@
                     return;
                 }
                 setProgressStage("Decode", 100, "3 asset drafts ready");
+                var assetSessionId = res.session_id || assetJobId;
+                state.activeGroupName = "[Qwen Asset] " + assetShort + " [" + String(assetSessionId).slice(0, 4) + "]";
+                state.variationCount = 0;
+                state.variationIndex = 0;
+                updateVariationsUi();
                 var cands = res.candidates || res.drafts || [];
-                showDraftCandidates(res.session_id || assetJobId, cands);
+                showDraftCandidates(assetSessionId, cands);
                 setTimeout(hideProgress, 900);
             });
             return;
@@ -1421,12 +1426,17 @@
                         return;
                     }
                     setProgressStage("Decode", 100, "3 draft candidates ready");
+                    var sessionId = res.session_id || jobId;
+                    state.activeGroupName = sanitizeGroupName(prompt || "Remove") + " [" + String(sessionId).slice(0, 4) + "]";
+                    state.variationCount = 0;
+                    state.variationIndex = 0;
+                    updateVariationsUi();
                     if (res.plan) {
                         var b = expRes.selectionBounds || expRes.bbox;
                         renderResolutionPlanText(res.plan, b[2] - b[0], b[3] - b[1]);
                     }
                     var candidates = res.candidates || res.drafts || [];
-                    showDraftCandidates(res.session_id || jobId, candidates);
+                    showDraftCandidates(sessionId, candidates);
                     setTimeout(hideProgress, 900);
                 });
             });
