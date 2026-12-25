@@ -31,6 +31,7 @@ from backend.app.image_pipeline import (
     normalize_bbox,
     prepare_global_overview,
     prepare_inpaint_mask_and_init,
+    resolve_inference_expand_px,
     resolve_mask_expand_px,
     wrap_prompt_with_context,
 )
@@ -601,11 +602,11 @@ def test_mask_expand_outward_smooth_transition_and_safety_cap(tmp_path: Path) ->
     """Verify auto expand formula, safety cap, mode guards, halo ramp, and native dilation."""
     h, w = 240, 240
     mask = np.zeros((h, w), dtype=np.uint8)
-    # 100x100 selection centered -> 2.5% * 100 = 2.5 -> clamped to 8 px; 70 px exterior margin.
+    # 100x100 selection centered -> 1% * 100 = 1 -> clamped to 2 px; 70 px exterior margin.
     mask[70:170, 70:170] = 255
 
-    assert resolve_mask_expand_px(mask, None, mode="generative_fill") == 8
-    assert resolve_mask_expand_px(mask, -1, mode="generative_fill") == 8
+    assert resolve_mask_expand_px(mask, None, mode="generative_fill") == 2
+    assert resolve_mask_expand_px(mask, -1, mode="generative_fill") == 2
     assert resolve_mask_expand_px(mask, 0, mode="generative_fill") == 0
     assert resolve_mask_expand_px(mask, 20, mode="generative_fill") == 20
     assert resolve_mask_expand_px(mask, -1, mode="generative_expand") == 0
@@ -613,6 +614,21 @@ def test_mask_expand_outward_smooth_transition_and_safety_cap(tmp_path: Path) ->
     assert resolve_mask_expand_px(mask, -1, mode="text_to_image") == 0
     assert resolve_mask_expand_px(mask, -1, mode="create_asset") == 0
     assert resolve_mask_expand_px(mask, 16, mode="generative_fill", lock_original_alpha=True) == 0
+
+    # Zipper-guard inference expansion pushes draft-scale conditioning >= 16 * scale px outward.
+    infer_draft = resolve_inference_expand_px(
+        mask, composite_expand_px=2, target_w=120, target_h=120, mode="generative_fill"
+    )
+    assert infer_draft == 32
+    assert resolve_inference_expand_px(
+        mask, 2, 120, 120, mode="generative_fill", requested_expand_px=0
+    ) == 0
+    assert resolve_inference_expand_px(
+        mask, 2, 120, 120, mode="generative_fill", lock_original_alpha=True
+    ) == 0
+    assert resolve_inference_expand_px(
+        mask, 2, 120, 120, mode="generative_expand"
+    ) == 0
 
     # Large mask in tight crop must cap expansion to preserve >= 12 px untouched exterior.
     tight_mask = np.zeros((200, 200), dtype=np.uint8)
@@ -710,6 +726,16 @@ def test_diagonal_railing_zero_error_invariance_and_multiband_seam() -> None:
     flat_fg = out_fg[:, :, :3].astype(np.float32) * afg + bg[:, :, :3].astype(np.float32) * (1.0 - afg)
     shift_fg = float(np.linalg.norm(flat_fg[40:120, 40:120].mean(axis=(0, 1)) - np.array([220.0, 40.0, 35.0])))
     assert shift_fg < 2.0
+
+    # Test smooth_edge=False produces crisp 1px edge strictly on orig_mask (0 px outward bleed).
+    out_crisp = composite_zero_bleed(
+        diag, diag, mask, feather_px=4, edge_blend=True, grain_match=False, mask_expand_px=12, smooth_edge=False
+    )
+    assert int(np.count_nonzero(out_crisp[mask == 0, 3])) == 0
+    assert int(np.count_nonzero(out_crisp[mask == 0, :3])) == 0
+    ac = out_crisp[:, :, 3:4].astype(np.float32) / 255.0
+    flat_crisp = out_crisp[:, :, :3].astype(np.float32) * ac + diag[:, :, :3].astype(np.float32) * (1.0 - ac)
+    assert float(np.abs(flat_crisp[40:216, 124:140] - diag[40:216, 124:140, :3]).mean()) < 1.0
 
     # Quadrature MAD grain brings interior noise ratio close to exterior noise.
     rng = np.random.default_rng(123)

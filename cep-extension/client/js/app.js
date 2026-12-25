@@ -1024,6 +1024,7 @@
             paddingRatio: padPct / 100.0,
             featherPx: featherPx,
             maskExpandPx: maskExpandPx,
+            smoothEdge: el("smoothEdgeToggle") ? !!el("smoothEdgeToggle").checked : true,
             edgeBlend: el("edgeBlendSelect").value || "delta_lab",
             grainMatch: !!el("grainMatchToggle").checked,
             lockOriginalAlpha: !!el("lockAlphaToggle").checked,
@@ -1516,6 +1517,7 @@
                     final_steps: adv.finalSteps,
                     native_prompt_boost: adv.nativePromptBoost,
                     mask_expand_px: adv.maskExpandPx,
+                    smooth_edge: adv.smoothEdge,
                     padding_ratio: adv.paddingRatio,
                     seed: adv.seedLocked ? adv.seed : -1
                 };
@@ -1588,6 +1590,7 @@
             edge_blend: adv.edgeBlend,
             feather_px: adv.featherPx,
             mask_expand_px: adv.maskExpandPx,
+            smooth_edge: adv.smoothEdge,
             grain_match: adv.grainMatch,
             final_steps: adv.finalSteps,
             native_prompt_boost: adv.nativePromptBoost,

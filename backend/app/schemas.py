@@ -192,6 +192,7 @@ class DraftRequest(BaseModel):
     final_steps: int | None = Field(default=None, ge=1, le=100)
     native_prompt_boost: bool = True
     mask_expand_px: int | None = Field(default=None, ge=-1, le=64)
+    smooth_edge: bool = True
     width: int | None = Field(default=None, gt=0)
     height: int | None = Field(default=None, gt=0)
 
@@ -227,6 +228,7 @@ class DraftResponse(BaseModel):
     spatial_hint: str
     preserve_rgba: bool
     mask_expand_px: int = 0
+    smooth_edge: bool = True
     anchor_bbox: list[int] | None = None
     context_before_path: str | None = None
     context_mask_rect: list[float] | None = None
@@ -247,6 +249,7 @@ class FinalRequest(BaseModel):
     edge_blend: bool | Literal["delta_lab", "color_match", "feather", "none"] = True
     feather_px: int = Field(default=4, ge=0, le=128)
     mask_expand_px: int | None = Field(default=None, ge=-1, le=64)
+    smooth_edge: bool = True
     grain_match: bool = False
     grain_strength: float = Field(default=1.0, ge=0.0, le=2.0)
     color_match_strength: float = Field(default=1.0, ge=0.0, le=2.0)
@@ -289,6 +292,7 @@ class FinalResponse(BaseModel):
     upscaled: bool = False
     preserve_rgba: bool = False
     mask_expand_px: int = 0
+    smooth_edge: bool = True
     plan: dict[str, Any]
     composite_applied: bool = False
 

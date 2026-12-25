@@ -33,6 +33,7 @@ from .image_pipeline import (
     load_rgba,
     prepare_global_overview,
     prepare_inpaint_mask_and_init,
+    resolve_inference_expand_px,
     resolve_mask_expand_px,
     save_rgba,
     wrap_prompt_with_context,
@@ -597,8 +598,9 @@ class BackendService:
                     and resolved_crop.is_file()
                     and resolved_mask.is_file()
                 ):
-                    if effective_preserve_rgba and (
-                        req.mask_expand_px is None or req.mask_expand_px < 0
+                    if (not req.smooth_edge) or (
+                        effective_preserve_rgba
+                        and (req.mask_expand_px is None or req.mask_expand_px < 0)
                     ):
                         effective_mask_expand_px = 0
                     else:
@@ -608,6 +610,20 @@ class BackendService:
                             mode=req.mode,
                             lock_original_alpha=False,
                         )
+                    if effective_preserve_rgba and (
+                        req.mask_expand_px is None or req.mask_expand_px < 0
+                    ):
+                        infer_expand_px = 0
+                    else:
+                        infer_expand_px = resolve_inference_expand_px(
+                            resolved_mask,
+                            effective_mask_expand_px,
+                            res_plan.draft_w,
+                            res_plan.draft_h,
+                            mode=req.mode,
+                            lock_original_alpha=False,
+                            requested_expand_px=req.mask_expand_px,
+                        )
                     draft_init_path, draft_mask_path, draft_masked_ref_path = (
                         prepare_inpaint_mask_and_init(
                             local_crop_path=resolved_crop,
@@ -616,7 +632,8 @@ class BackendService:
                             target_h=res_plan.draft_h,
                             out_dir=session_dir / "conditioning",
                             prefix="draft",
-                            mask_expand_px=effective_mask_expand_px,
+                            mask_expand_px=infer_expand_px,
+                            soft_ref_edge_sigma=1.5 if infer_expand_px > 0 else 0.0,
                         )
                     )
                     draft_ref_images.append(draft_masked_ref_path)
@@ -763,6 +780,7 @@ class BackendService:
                             feather_px=4,
                             edge_blend=True,
                             mask_expand_px=effective_mask_expand_px,
+                            smooth_edge=bool(req.smooth_edge),
                         )
                         ctx_out = drafts_dir / f"draft_{idx}_seed_{seed}_context.png"
                         save_rgba(ctx_comp, ctx_out)
@@ -841,6 +859,8 @@ class BackendService:
                 or self.settings.default_upscaler_preset,
                 "preserve_rgba": effective_preserve_rgba,
                 "mask_expand_px": effective_mask_expand_px,
+                "requested_mask_expand_px": req.mask_expand_px,
+                "smooth_edge": bool(req.smooth_edge),
                 "spatial_hint": spatial_hint,
                 "plan": res_plan.model_dump(),
                 "context_before_path": str(context_before_path) if context_before_path is not None else None,
@@ -863,6 +883,7 @@ class BackendService:
                 spatial_hint=spatial_hint,
                 preserve_rgba=effective_preserve_rgba,
                 mask_expand_px=effective_mask_expand_px,
+                smooth_edge=bool(req.smooth_edge),
                 anchor_bbox=anchor_bbox,
                 context_before_path=str(context_before_path) if context_before_path is not None else None,
                 context_mask_rect=context_mask_rect,
@@ -982,7 +1003,8 @@ class BackendService:
                 and session_data.get("has_overview_ref", True)
             )
 
-            if is_asset_mode or req.lock_original_alpha or mode in (
+            effective_smooth_edge = bool(req.smooth_edge)
+            if is_asset_mode or req.lock_original_alpha or (not effective_smooth_edge) or mode in (
                 "text_to_image",
                 "global_edit",
                 "generative_expand",
@@ -1000,8 +1022,42 @@ class BackendService:
                     mode=mode,
                     lock_original_alpha=False,
                 )
+            elif (
+                not bool(session_data.get("smooth_edge", True))
+                and not preserve_rgba
+                and local_mask_path is not None
+                and local_mask_path.is_file()
+            ):
+                effective_mask_expand_px = resolve_mask_expand_px(
+                    local_mask_path,
+                    req.mask_expand_px,
+                    mode=mode,
+                    lock_original_alpha=False,
+                )
             else:
                 effective_mask_expand_px = int(session_data.get("mask_expand_px", 0) or 0)
+
+            req_exp = (
+                req.mask_expand_px
+                if req.mask_expand_px is not None
+                else session_data.get("requested_mask_expand_px")
+            )
+            if is_asset_mode or req.lock_original_alpha or (
+                preserve_rgba and (req_exp is None or int(req_exp) < 0)
+            ):
+                infer_expand_px = 0
+            elif local_mask_path is not None and local_mask_path.is_file():
+                infer_expand_px = resolve_inference_expand_px(
+                    local_mask_path,
+                    effective_mask_expand_px,
+                    res_plan.final_w,
+                    res_plan.final_h,
+                    mode=mode,
+                    lock_original_alpha=False,
+                    requested_expand_px=req_exp,
+                )
+            else:
+                infer_expand_px = 0
 
             final_ref_images: list[Path] = []
             final_init_path: Path | None = None
@@ -1019,7 +1075,8 @@ class BackendService:
                         target_h=res_plan.final_h,
                         out_dir=final_dir / "conditioning",
                         prefix=f"final_seed_{req.seed}",
-                        mask_expand_px=effective_mask_expand_px,
+                        mask_expand_px=infer_expand_px,
+                        soft_ref_edge_sigma=1.5 if infer_expand_px > 0 else 0.0,
                     )
                 )
                 final_ref_images.append(final_masked_ref_path)
@@ -1177,6 +1234,7 @@ class BackendService:
                     lock_original_alpha=req.lock_original_alpha,
                     seed=req.seed,
                     mask_expand_px=effective_mask_expand_px,
+                    smooth_edge=effective_smooth_edge,
                 )
                 composite_applied = True
             else:
@@ -1197,6 +1255,7 @@ class BackendService:
                 upscaled=upscaled,
                 preserve_rgba=preserve_rgba,
                 mask_expand_px=effective_mask_expand_px,
+                smooth_edge=effective_smooth_edge,
                 plan=res_plan.model_dump(),
                 composite_applied=composite_applied,
             )

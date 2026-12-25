@@ -522,7 +522,7 @@ def test_draft_and_final_propagate_auto_mask_expand_px(tmp_path: Path) -> None:
     runner = MockSDRunner()
     app = create_app(settings=settings, runner=runner, start_ipc=False)
 
-    # 600x600 crop with 360x360 mask -> min(360,360)*0.025 = 9 px auto expand, 120 px exterior margin.
+    # 600x600 crop with 400x400 mask -> min(400,400)*0.01 = 4 px auto expand, 100 px exterior margin.
     crop_path, mask_path, overview_path = _create_crop_and_mask(tmp_path, 600, 600, transparent=False)
 
     with TestClient(app) as client:
@@ -539,31 +539,52 @@ def test_draft_and_final_propagate_auto_mask_expand_px(tmp_path: Path) -> None:
                 "global_overview_path": str(overview_path),
                 "num_candidates": 1,
                 "mask_expand_px": -1,
+                "smooth_edge": True,
             },
         )
         assert r_draft.status_code == 200
         draft = r_draft.json()
-        assert draft["mask_expand_px"] == 10
+        assert draft["mask_expand_px"] == 4
+        assert draft["smooth_edge"] is True
 
-        # Final with auto (-1) reuses session's mask_expand_px = 10.
+        # Final with auto (-1) reuses session's mask_expand_px = 4.
         r_final = client.post(
             "/jobs/final",
             json={
                 "session_id": draft["session_id"],
                 "seed": draft["candidates"][0]["seed"],
                 "mask_expand_px": -1,
+                "smooth_edge": True,
                 "edge_blend": False,
             },
         )
         assert r_final.status_code == 200
         final = r_final.json()
-        assert final["mask_expand_px"] == 10
+        assert final["mask_expand_px"] == 4
+        assert final["smooth_edge"] is True
 
         final_arr = np.array(Image.open(final["output_path"]).convert("RGBA"))
-        # Mask starts at x=100; dilated ring extends outward by 10 px -> x=95 must have smooth halo alpha.
-        assert 0 < int(final_arr[300, 95, 3]) < 255
+        # Mask starts at x=100; dilated ring extends outward by 4 px -> x=98 must have smooth halo alpha.
+        assert 0 < int(final_arr[300, 98, 3]) < 255
         # Far outside dilated ring (x=50) must stay strictly zero.
         assert int(final_arr[300, 50, 3]) == 0
+
+        # smooth_edge=False forces mask_expand_px == 0 and crisp exact mask clipping.
+        r_sharp = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "mask_expand_px": -1,
+                "smooth_edge": False,
+                "edge_blend": False,
+            },
+        )
+        assert r_sharp.status_code == 200
+        assert r_sharp.json()["mask_expand_px"] == 0
+        assert r_sharp.json()["smooth_edge"] is False
+        sharp_arr = np.array(Image.open(r_sharp.json()["output_path"]).convert("RGBA"))
+        assert int(sharp_arr[300, 98, 3]) == 0
 
         # Explicit 0 overrides back to strict exact mask.
         r_exact = client.post(
@@ -578,7 +599,7 @@ def test_draft_and_final_propagate_auto_mask_expand_px(tmp_path: Path) -> None:
         assert r_exact.status_code == 200
         assert r_exact.json()["mask_expand_px"] == 0
         exact_arr = np.array(Image.open(r_exact.json()["output_path"]).convert("RGBA"))
-        assert int(exact_arr[300, 95, 3]) == 0
+        assert int(exact_arr[300, 98, 3]) == 0
 
         # lock_original_alpha=True forces 0 even when explicit positive value is sent.
         r_locked = client.post(

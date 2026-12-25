@@ -766,11 +766,53 @@ def resolve_mask_expand_px(
         ys, xs = np.where(inside)
         sel_w = int(xs.max() - xs.min() + 1)
         sel_h = int(ys.max() - ys.min() + 1)
-        raw_px = max(8, min(24, int(round(0.025 * float(min(sel_w, sel_h))))))
+        raw_px = max(2, min(6, int(round(0.01 * float(min(sel_w, sel_h))))))
     else:
         raw_px = max(0, min(64, int(requested_expand_px)))
 
     return int(min(raw_px, safe_cap))
+
+
+def resolve_inference_expand_px(
+    mask_alpha: ImageInput,
+    composite_expand_px: int,
+    target_w: int,
+    target_h: int,
+    *,
+    mode: str = "generative_fill",
+    lock_original_alpha: bool = False,
+    requested_expand_px: int | None = None,
+) -> int:
+    """Compute zipper-guard outward expansion for model inference conditioning.
+
+    Pushes the diffusion RePaint / ViT patch boundary at least one full 16 px
+    patch outside the user's selection in render space so any latent boundary
+    zipper falls outside the final compositing mask and is cleanly discarded.
+    """
+    if lock_original_alpha or mode in _NO_EXPAND_MODES:
+        return 0
+    if requested_expand_px is not None and int(requested_expand_px) == 0:
+        return 0
+
+    mask = load_mask(mask_alpha)
+    inside = mask > 0
+    outside = ~inside
+    if not np.any(inside) or not np.any(outside):
+        return 0
+
+    dist_outside = cv2.distanceTransform(
+        outside.astype(np.uint8), distanceType=cv2.DIST_L2, maskSize=5
+    )
+    safe_cap = max(0, int(np.floor(float(dist_outside.max()))) - 16)
+    if safe_cap <= 0:
+        return 0
+
+    scale = max(
+        mask.shape[1] / float(max(1, int(target_w))),
+        mask.shape[0] / float(max(1, int(target_h))),
+    )
+    desired = max(int(composite_expand_px) + 12, int(round(16.0 * scale)))
+    return int(min(desired, safe_cap))
 
 
 def dilate_mask_outward(mask_alpha: ImageInput, expand_px: int) -> np.ndarray:
@@ -861,6 +903,7 @@ def composite_zero_bleed(
     lock_original_alpha: bool = False,
     seed: int = 0,
     mask_expand_px: int = 0,
+    smooth_edge: bool = True,
 ) -> np.ndarray:
     """Run the 5-layer RGBA composite pipeline returning exact `(crop_h, crop_w, 4)`.
 
@@ -868,8 +911,8 @@ def composite_zero_bleed(
     1. Exact integer size fit to `(crop_w, crop_h)` (defaults to original crop dimensions).
     2. Exterior-ring / Hermite / same-pixel halo Delta-LAB color calibration.
     3. Optional quadrature-matched spatially correlated L+chroma grain matching.
-    4. Multi-band Laplacian pyramid blend (opaque scenes with edge_blend) or C1
-       smoothstep inward/outward alpha transition (transparent scenes).
+    4. Detail-preserving C1 smoothstep transition (`smooth_edge=True`) or crisp 1 px
+       anti-aliased exact mask edge (`smooth_edge=False`).
     5. Alpha-safe combination strictly zeroed outside `effective_mask`.
     """
     orig = load_rgba(original_rgba)
@@ -880,8 +923,15 @@ def composite_zero_bleed(
     gen_fit = exact_fit_rgba(load_rgba(generated_rgba), target_w, target_h)
     mask_fit = load_mask(mask_alpha, target_size=(target_w, target_h))
 
+    if smooth_edge:
+        eff_expand_px = int(mask_expand_px)
+        eff_feather_px = int(feather_px)
+    else:
+        eff_expand_px = 0
+        eff_feather_px = min(1, int(feather_px))
+
     eff_mask, transition_mask = compute_outward_transition_mask(
-        mask_fit, expand_px=mask_expand_px, feather_px=feather_px
+        mask_fit, expand_px=eff_expand_px, feather_px=eff_feather_px
     )
 
     working = gen_fit
@@ -904,73 +954,6 @@ def composite_zero_bleed(
             strength=grain_strength,
             seed=seed,
         )
-
-    opaque_scene = bool(
-        np.all(orig_fit[:, :, 3] > 240) and np.all(working[:, :, 3] > 240)
-    )
-    use_multiband = bool(
-        edge_blend
-        and color_match_strength > 0.0
-        and opaque_scene
-        and not lock_original_alpha
-        and np.any(eff_mask > 0)
-        and np.any(eff_mask == 0)
-    )
-
-    if use_multiband:
-        safe_orig = orig_fit[:, :, :3].copy()
-        safe_orig[mask_fit > 0] = working[mask_fit > 0, :3]
-
-        o_lab = cv2.cvtColor(safe_orig.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
-        g_lab = cv2.cvtColor(working[:, :, :3].astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
-        halo = (eff_mask > 0) & (mask_fit == 0)
-        if np.any(halo):
-            de_halo = np.linalg.norm(o_lab - g_lab, axis=2)
-            bad_halo = halo & (de_halo > 35.0)
-            safe_orig[bad_halo] = working[bad_halo, :3]
-
-        n_lvl = 5 if int(mask_expand_px) >= 10 else 4
-        mb_rgb = multiband_laplacian_blend(
-            safe_orig, working[:, :, :3], transition_mask, levels=n_lvl
-        )
-
-        # Edge-aware foreground gate: distinct foreground objects keep crisp pure colors & alpha.
-        orig_ext_near = _masked_gaussian_blur(
-            cv2.cvtColor(orig_fit[:, :, :3].astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB),
-            eff_mask == 0,
-            sigma=3.0,
-        )
-        de_near = np.linalg.norm(orig_ext_near - g_lab, axis=2)
-        bg_sim = np.clip((40.0 - de_near) / 15.0, 0.0, 1.0).astype(np.float32)
-        bg_sim = cv2.GaussianBlur(bg_sim, (0, 0), sigmaX=4.0)
-        final_rgb = np.clip(
-            np.round(
-                mb_rgb.astype(np.float32) * bg_sim[:, :, None]
-                + working[:, :, :3].astype(np.float32) * (1.0 - bg_sim[:, :, None])
-            ),
-            0,
-            255,
-        ).astype(np.uint8)
-
-        dist_in = cv2.distanceTransform(
-            (eff_mask > 0).astype(np.uint8), distanceType=cv2.DIST_L2, maskSize=5
-        )
-        aa_w = float(
-            max(2, min(4, int(mask_expand_px) // 3 if int(mask_expand_px) > 0 else max(2, feather_px)))
-        )
-        t_aa = np.clip(dist_in / aa_w, 0.0, 1.0)
-        aa_alpha = (t_aa * t_aa * (3.0 - 2.0 * t_aa)).astype(np.float32)
-        eff_alpha = aa_alpha * bg_sim + transition_mask * (1.0 - bg_sim)
-
-        ai_alpha = working[:, :, 3].astype(np.float32) / 255.0
-        final_alpha_u8 = np.clip(np.round(ai_alpha * eff_alpha * 255.0), 0, 255).astype(np.uint8)
-        final_alpha_u8[eff_mask == 0] = 0
-
-        out = np.zeros((target_h, target_w, 4), dtype=np.uint8)
-        visible = final_alpha_u8 > 0
-        out[visible, :3] = final_rgb[visible]
-        out[:, :, 3] = final_alpha_u8
-        return out
 
     ai_alpha = working[:, :, 3].astype(np.float32) / 255.0
     combined_alpha = ai_alpha * transition_mask
@@ -1024,6 +1007,7 @@ def prepare_inpaint_mask_and_init(
     out_dir: Path | str,
     prefix: str = "render",
     mask_expand_px: int = 0,
+    soft_ref_edge_sigma: float = 0.0,
 ) -> tuple[Path, Path, Path]:
     """Prepare size-matched RGBA init, 8-bit `L` mask, and gray-hole reference image.
 
@@ -1035,7 +1019,8 @@ def prepare_inpaint_mask_and_init(
       Qwen-Image-2.1 cannot self-attention copy the original unwanted object.
 
     When `mask_expand_px > 0`, the mask is dilated outward at native crop resolution
-    before resizing so model conditioning matches the composite transition halo.
+    before resizing. When `soft_ref_edge_sigma > 0`, the gray-hole reference edge is
+    softened gently (while `--mask` remains crisp) to suppress ViT Gibbs ringing.
     """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -1056,7 +1041,18 @@ def prepare_inpaint_mask_and_init(
     mask_path = out / f"{prefix}_mask_l.png"
     Image.fromarray(mask_l, mode="L").save(mask_path, format="PNG")
 
-    blend_2d = mask_l.astype(np.float32) / 255.0
+    if float(soft_ref_edge_sigma) > 0.0:
+        blend_2d = np.clip(
+            cv2.GaussianBlur(
+                mask_l.astype(np.float32) / 255.0,
+                (0, 0),
+                sigmaX=float(soft_ref_edge_sigma),
+            ),
+            0.0,
+            1.0,
+        )
+    else:
+        blend_2d = mask_l.astype(np.float32) / 255.0
     blend = blend_2d[:, :, None]
     gray_rgb = np.full((target_h, target_w, 3), 128.0, dtype=np.float32)
     orig_rgb = init_rgba[:, :, :3].astype(np.float32)
@@ -1069,9 +1065,10 @@ def prepare_inpaint_mask_and_init(
     masked_ref_rgba[:, :, 3] = np.clip(
         np.round(orig_alpha * (1.0 - blend_2d) + 255.0 * blend_2d), 0, 255
     ).astype(np.uint8)
-    # Guarantee completely unchanged pixels outside mask_l == 0.
-    untouched = mask_l == 0
-    masked_ref_rgba[untouched] = init_rgba[untouched]
+    if float(soft_ref_edge_sigma) <= 0.0:
+        # Guarantee completely unchanged pixels outside mask_l == 0 when crisp ref edge requested.
+        untouched = mask_l == 0
+        masked_ref_rgba[untouched] = init_rgba[untouched]
 
     masked_ref_path = out / f"{prefix}_ref_masked.png"
     save_rgba(masked_ref_rgba, masked_ref_path)
@@ -1271,6 +1268,7 @@ def build_draft_context_preview(
     feather_px: int = 4,
     edge_blend: bool = True,
     mask_expand_px: int = 0,
+    smooth_edge: bool = True,
 ) -> np.ndarray:
     """Composite a draft candidate seamlessly onto a wider surrounding context slice.
 
@@ -1297,6 +1295,7 @@ def build_draft_context_preview(
         grain_strength=1.0,
         seed=0,
         mask_expand_px=mask_expand_px,
+        smooth_edge=smooth_edge,
     )
 
     sx = float(ctx_w) / float(cx2 - cx1)
