@@ -153,33 +153,45 @@
                 entry.backendDir
             ];
 
-            var spawnCmd = entry.pythonBin;
-            var spawnArgs = uvicornArgs;
-            var useVisibleConsole = !!(isWin && self.showConsole);
-            if (useVisibleConsole) {
-                spawnCmd = "cmd.exe";
-                spawnArgs = ["/c", "start", "Qwen Studio Backend", entry.pythonBin].concat(uvicornArgs);
+            var childEnv = {};
+            var baseEnv = (this.proc && this.proc.env) ? this.proc.env : {};
+            var envKey;
+            for (envKey in baseEnv) {
+                if (Object.prototype.hasOwnProperty.call(baseEnv, envKey)) {
+                    childEnv[envKey] = baseEnv[envKey];
+                }
             }
+            childEnv.PYTHONUNBUFFERED = "1";
+            childEnv.QWEN_SHOW_CONSOLE = (isWin && self.showConsole) ? "1" : "0";
 
             var spawnOpts = {
                 cwd: self.config.projectRoot,
                 detached: true,
                 stdio: "ignore",
-                windowsHide: true
+                windowsHide: true,
+                env: childEnv
             };
 
+            var spawnFailed = false;
             try {
-                var child = self.cp.spawn(spawnCmd, spawnArgs, spawnOpts);
-                self.childProcess = useVisibleConsole ? null : child;
+                var child = self.cp.spawn(entry.pythonBin, uvicornArgs, spawnOpts);
+                self.childProcess = child;
                 self.launchedByPanel = true;
                 if (child && typeof child.unref === "function") {
                     child.unref();
                 }
-                if (!useVisibleConsole && child && typeof child.on === "function") {
-                    child.on("error", function () {
+                if (child && typeof child.on === "function") {
+                    child.on("error", function (spawnEvtErr) {
                         self.starting = false;
                         self.launchedByPanel = false;
                         self.childProcess = null;
+                        if (!spawnFailed) {
+                            spawnFailed = true;
+                            callback(
+                                new Error("Failed to launch backend: " + (spawnEvtErr ? spawnEvtErr.message : "spawn error")),
+                                { alreadyRunning: false, launched: false }
+                            );
+                        }
                     });
                     child.on("exit", function () {
                         self.starting = false;
@@ -192,8 +204,11 @@
                 return;
             }
 
-            self.waitForHealth(20000, 700, function (waitErr, waitData, waitTransport) {
+            self.waitForHealth(25000, 700, function (waitErr, waitData, waitTransport) {
                 self.starting = false;
+                if (spawnFailed) {
+                    return;
+                }
                 callback(waitErr, {
                     alreadyRunning: false,
                     launched: true,

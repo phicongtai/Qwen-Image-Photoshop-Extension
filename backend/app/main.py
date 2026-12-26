@@ -72,6 +72,48 @@ logger = logging.getLogger(__name__)
 
 APP_VERSION = "0.2.0"
 
+_CONSOLE_STREAM: Any = None
+
+
+def _attach_visible_windows_console() -> bool:
+    """Allocate and show a native Windows console window when `QWEN_SHOW_CONSOLE=1`."""
+    global _CONSOLE_STREAM
+    if os.name != "nt" or os.environ.get("QWEN_SHOW_CONSOLE") != "1":
+        return False
+    try:
+        import ctypes
+
+        k32 = ctypes.windll.kernel32
+        u32 = ctypes.windll.user32
+        hwnd = k32.GetConsoleWindow()
+        visible = bool(u32.IsWindowVisible(hwnd)) if hwnd else False
+        if hwnd and not visible:
+            k32.FreeConsole()
+            k32.AllocConsole()
+        elif not hwnd:
+            k32.AllocConsole()
+
+        hwnd = k32.GetConsoleWindow()
+        if hwnd:
+            u32.ShowWindow(hwnd, 5)
+            k32.SetConsoleTitleW("Qwen Studio Backend")
+
+        con_out = open("CONOUT$", "w", encoding="utf-8", buffering=1)
+        _CONSOLE_STREAM = con_out
+        sys.stdout = con_out
+        sys.stderr = con_out
+
+        for logger_name in ("", "uvicorn", "uvicorn.error", "uvicorn.access"):
+            target_logger = logging.getLogger(logger_name)
+            for handler in target_logger.handlers:
+                if isinstance(handler, logging.StreamHandler):
+                    handler.stream = con_out
+
+        _log_stage("Backend console attached — waiting for requests from Photoshop...")
+        return True
+    except Exception:
+        return False
+
 
 def _log_stage(message: str) -> None:
     """Print a concise timestamped pipeline stage line to Python stdout."""
@@ -1766,6 +1808,7 @@ def create_app(
         resolved_settings.work_dir.mkdir(parents=True, exist_ok=True)
         resolved_settings.ipc_dir.mkdir(parents=True, exist_ok=True)
         if start_ipc:
+            _attach_visible_windows_console()
             ipc_watcher.start()
         try:
             yield
