@@ -586,6 +586,20 @@
         return "[Qwen AI] " + (clean || "Result");
     }
 
+    function getStoredVramSafetyCap() {
+        try {
+            if (typeof global.localStorage !== "undefined") {
+                var val = global.localStorage.getItem("qwen_vram_safety_cap");
+                if (val === "1" || val === "0") {
+                    return val;
+                }
+            }
+        } catch (_e) {
+            /* Ignore storage errors. */
+        }
+        return null;
+    }
+
     function isVramSafetyCapEnabled() {
         var toggle = el("vramSafetyCapToggle");
         return !!(toggle && toggle.checked);
@@ -599,6 +613,11 @@
         var vramMb = Number(hw.vram_mb || 0);
         var vramLabel = vramMb > 0 ? (" " + (vramMb / 1024).toFixed(1) + "G") : "";
         setText("gpuProfileBadge", String(profName) + vramLabel);
+
+        var vramToggle = el("vramSafetyCapToggle");
+        if (vramToggle && profName === "ultra_low" && getStoredVramSafetyCap() === null) {
+            vramToggle.checked = true;
+        }
 
         var safeDim = prof.vram_safety_max_dim || prof.max_render_dim || 0;
         if (isVramSafetyCapEnabled() && safeDim) {
@@ -1870,6 +1889,16 @@
             el("smoothEdgeToggle").onchange = updateSectionSummaries;
         }
         el("vramSafetyCapToggle").onchange = function () {
+            try {
+                if (typeof global.localStorage !== "undefined") {
+                    global.localStorage.setItem(
+                        "qwen_vram_safety_cap",
+                        el("vramSafetyCapToggle").checked ? "1" : "0"
+                    );
+                }
+            } catch (_e) {
+                /* Ignore storage errors. */
+            }
             if (state.statusData) {
                 updateStatusHeader(state.statusData);
             }
@@ -1998,6 +2027,10 @@
         }
         if (el("showConsoleToggle")) {
             el("showConsoleToggle").checked = showConsolePref;
+        }
+        var storedVramCap = getStoredVramSafetyCap();
+        if (el("vramSafetyCapToggle") && storedVramCap !== null) {
+            el("vramSafetyCapToggle").checked = (storedVramCap === "1");
         }
         if (state.launcher && typeof state.launcher.setShowConsole === "function") {
             state.launcher.setShowConsole(showConsolePref);

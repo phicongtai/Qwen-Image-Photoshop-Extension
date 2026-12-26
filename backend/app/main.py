@@ -66,7 +66,7 @@ from .schemas import (
     PresetsResponse,
     StatusResponse,
 )
-from .sd_runner import GenerationRequest, SDRunner
+from .sd_runner import GenerationRequest, SDRunner, is_vram_oom_error
 
 logger = logging.getLogger(__name__)
 
@@ -1454,11 +1454,98 @@ class BackendService:
                         message=msg,
                     )
 
-                raw_result_path = Path(
-                    self.runner.run_generation(
-                        job_id, gen_req, preset, profile, on_progress=_on_progress
+                try:
+                    raw_result_path = Path(
+                        self.runner.run_generation(
+                            job_id, gen_req, preset, profile, on_progress=_on_progress
+                        )
                     )
-                )
+                except RuntimeError as exc:
+                    if (
+                        not is_vram_oom_error(exc)
+                        or self._is_cancelled(job_id)
+                        or max(res_plan.final_w, res_plan.final_h) <= profile.vram_safety_max_dim
+                    ):
+                        raise
+                    fallback_plan = plan_resolution(
+                        mask_w=res_plan.crop_w,
+                        mask_h=res_plan.crop_h,
+                        doc_w=int(session_data["doc_w"]),
+                        doc_h=int(session_data["doc_h"]),
+                        profile=profile,
+                        base_padding_ratio=0.0,
+                        final_steps=final_steps,
+                        draft_steps=res_plan.draft_steps,
+                        vram_safety_cap=True,
+                    )
+                    if (fallback_plan.final_w, fallback_plan.final_h) == (
+                        res_plan.final_w,
+                        res_plan.final_h,
+                    ):
+                        raise
+                    _log_stage(
+                        f"VRAM OOM at {res_plan.final_w}x{res_plan.final_h} -> "
+                        f"auto-falling back to safe Tier {fallback_plan.tier} "
+                        f"({fallback_plan.final_w}x{fallback_plan.final_h})"
+                    )
+                    self._update_job(
+                        job_id,
+                        step=0,
+                        total_steps=final_steps,
+                        message=(
+                            f"VRAM OOM at {res_plan.final_w}x{res_plan.final_h}; "
+                            f"retrying at safe {fallback_plan.tier} "
+                            f"({fallback_plan.final_w}x{fallback_plan.final_h})..."
+                        ),
+                    )
+                    prev_init_path = final_init_path
+                    res_plan = fallback_plan
+                    if (
+                        has_masked_hole_ref
+                        and local_crop_path is not None
+                        and local_mask_path is not None
+                    ):
+                        final_init_path, final_mask_path, final_masked_ref_path = (
+                            prepare_inpaint_mask_and_init(
+                                local_crop_path=local_crop_path,
+                                local_mask_path=local_mask_path,
+                                target_w=res_plan.final_w,
+                                target_h=res_plan.final_h,
+                                out_dir=final_dir / "conditioning",
+                                prefix=f"final_seed_{req.seed}_safe",
+                                mask_expand_px=infer_expand_px,
+                                soft_ref_edge_sigma=1.5 if infer_expand_px > 0 else 0.0,
+                            )
+                        )
+                        final_ref_images = [
+                            final_init_path
+                            if has_scene_preserve_mask
+                            else final_masked_ref_path
+                        ]
+                        if use_overview_ref and overview_path is not None:
+                            final_ref_images.append(overview_path)
+                        final_ref_images.extend(extra_ref_images)
+                        if not (req.strict_layout_lock and init_image != prev_init_path):
+                            init_image = final_init_path
+                    gen_req = GenerationRequest(
+                        prompt=wrapped_prompt,
+                        width=res_plan.final_w,
+                        height=res_plan.final_h,
+                        steps=final_steps,
+                        seed=req.seed,
+                        ref_images=final_ref_images,
+                        output_path=raw_out,
+                        preserve_rgba=preserve_rgba,
+                        is_draft=False,
+                        init_image=init_image,
+                        mask_image=final_mask_path,
+                        strength=strength,
+                    )
+                    raw_result_path = Path(
+                        self.runner.run_generation(
+                            job_id, gen_req, preset, profile, on_progress=_on_progress
+                        )
+                    )
                 if self._is_cancelled(job_id):
                     raise JobCancelledError(f"Job {job_id} was cancelled")
 
@@ -1540,51 +1627,65 @@ class BackendService:
                             tiles_dir = final_dir / "tiled_refine"
                             tiles_dir.mkdir(parents=True, exist_ok=True)
                             refined_tiles: list[tuple[tuple[int, int, int, int], Path]] = []
-                            for t_idx, (tx1, ty1, tx2, ty2) in enumerate(tiles):
-                                if self._is_cancelled(job_id):
-                                    raise JobCancelledError(f"Job {job_id} was cancelled")
-                                rw = max(256, int(round((tx2 - tx1) / 32.0)) * 32)
-                                rh = max(256, int(round((ty2 - ty1) / 32.0)) * 32)
-                                tile_in = tiles_dir / f"tile_{t_idx}_in.png"
-                                tile_out = tiles_dir / f"tile_{t_idx}_out.png"
-                                save_rgba(
-                                    exact_fit_rgba(gen_rgba[ty1:ty2, tx1:tx2], rw, rh),
-                                    tile_in,
+                            try:
+                                for t_idx, (tx1, ty1, tx2, ty2) in enumerate(tiles):
+                                    if self._is_cancelled(job_id):
+                                        raise JobCancelledError(f"Job {job_id} was cancelled")
+                                    rw = max(256, int(round((tx2 - tx1) / 32.0)) * 32)
+                                    rh = max(256, int(round((ty2 - ty1) / 32.0)) * 32)
+                                    tile_in = tiles_dir / f"tile_{t_idx}_in.png"
+                                    tile_out = tiles_dir / f"tile_{t_idx}_out.png"
+                                    save_rgba(
+                                        exact_fit_rgba(gen_rgba[ty1:ty2, tx1:tx2], rw, rh),
+                                        tile_in,
+                                    )
+                                    self._update_job(
+                                        job_id,
+                                        step=final_steps,
+                                        total_steps=final_steps,
+                                        message=f"Hi-Res Tiled Refine {t_idx + 1}/{len(tiles)}",
+                                    )
+                                    t_req = GenerationRequest(
+                                        prompt=refine_prompt,
+                                        width=rw,
+                                        height=rh,
+                                        steps=final_steps,
+                                        seed=req.seed,
+                                        ref_images=[tile_in],
+                                        output_path=tile_out,
+                                        preserve_rgba=False,
+                                        is_draft=False,
+                                        init_image=tile_in,
+                                        mask_image=None,
+                                        strength=req.tiled_refine_strength,
+                                    )
+                                    _log_stage(
+                                        f"TILED-REFINE {t_idx + 1}/{len(tiles)} box=({tx1},{ty1},{tx2},{ty2}) render={rw}x{rh}"
+                                    )
+                                    returned_tile = Path(
+                                        self.runner.run_generation(job_id, t_req, preset, profile)
+                                    )
+                                    refined_tiles.append(((tx1, ty1, tx2, ty2), returned_tile))
+                                gen_rgba = stitch_refined_tiles(
+                                    gen_rgba,
+                                    refined_tiles,
+                                    overlap=tile_overlap,
+                                    lab_anchor_sigma=40.0,
+                                )
+                                tiled_refined = True
+                            except RuntimeError as exc:
+                                if not is_vram_oom_error(exc) or self._is_cancelled(job_id):
+                                    raise
+                                _log_stage(
+                                    "TILED-REFINE VRAM OOM -> keeping clean ESRGAN-upscaled output"
                                 )
                                 self._update_job(
                                     job_id,
                                     step=final_steps,
                                     total_steps=final_steps,
-                                    message=f"Hi-Res Tiled Refine {t_idx + 1}/{len(tiles)}",
+                                    message="Tiled Refine skipped (VRAM limit); keeping ESRGAN upscale",
                                 )
-                                t_req = GenerationRequest(
-                                    prompt=refine_prompt,
-                                    width=rw,
-                                    height=rh,
-                                    steps=final_steps,
-                                    seed=req.seed,
-                                    ref_images=[tile_in],
-                                    output_path=tile_out,
-                                    preserve_rgba=False,
-                                    is_draft=False,
-                                    init_image=tile_in,
-                                    mask_image=None,
-                                    strength=req.tiled_refine_strength,
-                                )
-                                _log_stage(
-                                    f"TILED-REFINE {t_idx + 1}/{len(tiles)} box=({tx1},{ty1},{tx2},{ty2}) render={rw}x{rh}"
-                                )
-                                returned_tile = Path(
-                                    self.runner.run_generation(job_id, t_req, preset, profile)
-                                )
-                                refined_tiles.append(((tx1, ty1, tx2, ty2), returned_tile))
-                            gen_rgba = stitch_refined_tiles(
-                                gen_rgba,
-                                refined_tiles,
-                                overlap=tile_overlap,
-                                lab_anchor_sigma=40.0,
-                            )
-                            tiled_refined = True
+                                tiled_refined = False
 
                 if (
                     orig_rgba is not None

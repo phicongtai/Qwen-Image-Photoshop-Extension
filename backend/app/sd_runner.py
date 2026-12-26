@@ -22,6 +22,21 @@ from .presets import ModelPreset, UpscalerPreset
 
 _PROGRESS_RE = re.compile(r"(?:step\s+|[\|\s])(\d+)\s*/\s*(\d+)", re.IGNORECASE)
 
+_VRAM_OOM_MARKERS = (
+    "out of memory",
+    "cudamalloc failed",
+    "failed to allocate cuda",
+    "failed to allocate vulkan",
+    "failed to reserve graph buffers",
+    "vk_error_out_of_device_memory",
+)
+
+
+def is_vram_oom_error(exc: BaseException | str) -> bool:
+    """Return True when an exception or stderr tail indicates GPU/VRAM OOM."""
+    text = str(exc).lower()
+    return any(marker in text for marker in _VRAM_OOM_MARKERS)
+
 
 def _emit_console(message: str) -> None:
     """Print a timestamped live log line to stdout without crashing detached hosts."""

@@ -808,3 +808,156 @@ def test_zone3_contiguous_tiled_refine_runs_pass2_and_stitches(tmp_path: Path) -
         assert opt_out["upscaled"] is True
         assert opt_out["tiled_refined"] is False
         assert len(runner.generation_calls) == 1
+
+
+def test_final_auto_recovers_from_cuda_oom_to_safe_tier(tmp_path: Path) -> None:
+    """When Pass 1 hits CUDA OOM above `vram_safety_max_dim`, Final auto-retries at safe 1K tier."""
+    settings = _make_settings(tmp_path)
+    oom_triggered = {"done": False}
+
+    class OOMOnceRunner(MockSDRunner):
+        def run_generation(
+            self,
+            job_id: str,
+            req: GenerationRequest,
+            preset: ModelPreset,
+            profile: Any,
+            on_progress: Any = None,
+        ) -> Path:
+            if not req.is_draft and not oom_triggered["done"]:
+                oom_triggered["done"] = True
+                self.generation_calls.append(req)
+                raise RuntimeError(
+                    "ggml_backend_cuda_alloc_buffer: allocating 8545.88 MiB on device 0: "
+                    "cudaMalloc failed: out of memory"
+                )
+            return super().run_generation(job_id, req, preset, profile, on_progress=on_progress)
+
+    runner = OOMOnceRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+
+    w, h = 2680, 3418
+    crop_arr = np.full((h, w, 4), [70, 80, 95, 255], dtype=np.uint8)
+    mask_arr = np.zeros((h, w), dtype=np.uint8)
+    mask_arr[200:3200, 200:2480] = 255
+    crop_path = tmp_path / "oom_crop.png"
+    mask_path = tmp_path / "oom_mask.png"
+    Image.fromarray(crop_arr, mode="RGBA").save(crop_path)
+    Image.fromarray(mask_arr, mode="L").save(mask_path)
+
+    with TestClient(app) as client:
+        r_draft = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_fill",
+                "prompt": "realistic brushed metal texture",
+                "doc_w": 3744,
+                "doc_h": 5616,
+                "bbox": [0, 1438, 2680, 4856],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "num_candidates": 1,
+                "base_padding_ratio": 0.0,
+                "vram_safety_cap": False,
+            },
+        )
+        assert r_draft.status_code == 200
+        draft = r_draft.json()
+        assert draft["plan"]["tier"] == "2K"
+
+        runner.generation_calls.clear()
+        runner.upscale_calls.clear()
+        r_final = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "tiled_refine": False,
+                "edge_blend": False,
+                "mask_expand_px": 0,
+            },
+        )
+        assert r_final.status_code == 200
+        final = r_final.json()
+        assert final["status"] == "completed"
+        assert final["upscaled"] is True
+        assert final["plan"]["tier"] == "1K"
+        assert final["plan"]["vram_safety_cap_applied"] is True
+        assert final["width"] == w and final["height"] == h
+        assert len(runner.generation_calls) == 2
+        assert max(runner.generation_calls[0].width, runner.generation_calls[0].height) > 1376
+        assert max(runner.generation_calls[1].width, runner.generation_calls[1].height) <= 1376
+
+
+def test_final_tiled_refine_oom_falls_back_to_esrgan_cleanly(tmp_path: Path) -> None:
+    """When Pass 2 Hi-Res Tiled Refine hits CUDA OOM, Final still returns the ESRGAN output."""
+    settings = _make_settings(tmp_path)
+
+    class TiledOOMRunner(MockSDRunner):
+        def run_generation(
+            self,
+            job_id: str,
+            req: GenerationRequest,
+            preset: ModelPreset,
+            profile: Any,
+            on_progress: Any = None,
+        ) -> Path:
+            # Pass 2 refine tiles have mask_image=None and strength < 1.0.
+            if not req.is_draft and req.mask_image is None and req.strength == 0.35:
+                self.generation_calls.append(req)
+                raise RuntimeError("ggml_galloc_reserve_n_impl: failed to allocate CUDA0 buffer")
+            return super().run_generation(job_id, req, preset, profile, on_progress=on_progress)
+
+    runner = TiledOOMRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+
+    w, h = 2680, 3418
+    crop_arr = np.full((h, w, 4), [70, 80, 95, 255], dtype=np.uint8)
+    mask_arr = np.zeros((h, w), dtype=np.uint8)
+    mask_arr[200:3200, 200:2480] = 255
+    crop_path = tmp_path / "tile_oom_crop.png"
+    mask_path = tmp_path / "tile_oom_mask.png"
+    Image.fromarray(crop_arr, mode="RGBA").save(crop_path)
+    Image.fromarray(mask_arr, mode="L").save(mask_path)
+
+    with TestClient(app) as client:
+        r_draft = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_fill",
+                "prompt": "clean studio background",
+                "doc_w": w,
+                "doc_h": h,
+                "bbox": [0, 0, w, h],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "num_candidates": 1,
+                "base_padding_ratio": 0.0,
+                "vram_safety_cap": True,
+            },
+        )
+        assert r_draft.status_code == 200
+        draft = r_draft.json()
+        assert draft["plan"]["needs_upscale"] is True
+        assert draft["plan"]["tier"] == "1K"
+
+        runner.generation_calls.clear()
+        runner.upscale_calls.clear()
+        r_final = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "tiled_refine": True,
+                "tiled_refine_strength": 0.35,
+                "edge_blend": False,
+                "mask_expand_px": 0,
+            },
+        )
+        assert r_final.status_code == 200
+        final = r_final.json()
+        assert final["status"] == "completed"
+        assert final["upscaled"] is True
+        assert final["tiled_refined"] is False
+        assert final["width"] == w and final["height"] == h
+        assert len(runner.upscale_calls) == 1

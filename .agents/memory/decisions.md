@@ -224,3 +224,11 @@
   1. Add a **`Show Python Console`** toggle (`showConsoleToggle`, enabled by default, persisted in `localStorage`) in *Engine & Hardware*. `BackendLauncher.ensureRunning` always spawns `entry.pythonBin` directly with `-u` (`PYTHONUNBUFFERED=1`) and `QWEN_SHOW_CONSOLE=1`/`0` (avoiding `cmd.exe /c start` which silently fails inside `CEPHtmlEngine`). On Windows, `backend/app/main.py` calls `_attach_visible_windows_console()` (`AllocConsole` + `ShowWindow(SW_SHOW)` + `CONOUT$` stream & logging handler rebinding). Also add `-u` to `scripts/start_backend.bat`.
   2. Replace newline-only pipe iteration in `SDRunner._run_subprocess` with `_iter_output_lines` splitting on both `\r` and `\n`, stream every `sd-cli` line live to timestamped Python stdout (`_emit_console`), add concise `[QWEN]` pipeline stage logs in `main.py`, and run a 10-second elapsed-time heartbeat thread that updates both stdout and Photoshop's progress text during long Step 1 / prefix-cache builds.
 - **Rationale**: Gives users immediate visual confirmation that Python and `sd-cli` are actively progressing instead of appearing frozen during multi-minute Tier 2K renders on 4 GB VRAM GPUs.
+
+## DEC-033: Automatic VRAM OOM Safe-Tier Recovery & `ultra_low` Smart Cap Default
+- **Status**: Accepted
+- **Decision**:
+  1. Add `is_vram_oom_error(exc)` in `backend/app/sd_runner.py` matching CUDA/Vulkan OOM and graph-buffer allocation failure markers.
+  2. In `BackendService.run_final`, catch VRAM OOM during Pass 1 when `max(final_w, final_h) > profile.vram_safety_max_dim`, re-plan automatically with `vram_safety_cap=True` (safe `1K` tier + ESRGAN upscale + Hi-Res Tiled Refine), re-prepare conditioning at the safe resolution, and retry once instead of returning HTTP 500. During Pass 2 Hi-Res Tiled Refine, gracefully fall back to the clean ESRGAN-upscaled output (`tiled_refined=False`) on VRAM OOM.
+  3. In the CEP panel (`cep-extension/client/js/app.js`), persist `vramSafetyCapToggle` in `localStorage` (`qwen_vram_safety_cap`) and auto-enable it on `ultra_low` profiles when the user has not saved an explicit override.
+- **Rationale**: Prevents 8.5–10 GB `transformer_blocks.0` workspace allocation crashes when running Tier 2K edits on <= 6 GB VRAM GPUs while keeping explicit opt-out control and zero regressions on higher-VRAM systems.
