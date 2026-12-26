@@ -139,41 +139,44 @@
             self.starting = true;
             notify("Starting local backend...");
 
-            var isWin = this.proc && this.proc.platform === "win32";
-            var uvicornArgs = [
-                "-u",
-                "-m",
-                "uvicorn",
-                "app.main:app",
-                "--host",
-                String(self.config.backendHost),
-                "--port",
-                String(self.config.backendPort),
-                "--app-dir",
-                entry.backendDir
-            ];
-
-            var childEnv = {};
-            var baseEnv = (this.proc && this.proc.env) ? this.proc.env : {};
-            var envKey;
-            for (envKey in baseEnv) {
-                if (Object.prototype.hasOwnProperty.call(baseEnv, envKey)) {
-                    childEnv[envKey] = baseEnv[envKey];
-                }
-            }
-            childEnv.PYTHONUNBUFFERED = "1";
-            childEnv.QWEN_SHOW_CONSOLE = (isWin && self.showConsole) ? "1" : "0";
-
-            var spawnOpts = {
-                cwd: self.config.projectRoot,
-                detached: true,
-                stdio: "ignore",
-                windowsHide: true,
-                env: childEnv
-            };
-
             var spawnFailed = false;
             try {
+                var isWin = !!(self.proc && self.proc.platform === "win32");
+                var uvicornArgs = [
+                    "-u",
+                    "-m",
+                    "uvicorn",
+                    "app.main:app",
+                    "--host",
+                    String(self.config.backendHost),
+                    "--port",
+                    String(self.config.backendPort),
+                    "--app-dir",
+                    entry.backendDir
+                ];
+
+                var spawnOpts = {
+                    cwd: self.config.projectRoot,
+                    detached: true,
+                    stdio: "ignore",
+                    windowsHide: true
+                };
+
+                var baseEnv = (self.proc && self.proc.env) ? self.proc.env : null;
+                if (baseEnv) {
+                    var envKeys = Object.keys(baseEnv);
+                    if (envKeys.length > 0) {
+                        var childEnv = {};
+                        var ei;
+                        for (ei = 0; ei < envKeys.length; ei++) {
+                            childEnv[envKeys[ei]] = baseEnv[envKeys[ei]];
+                        }
+                        childEnv.PYTHONUNBUFFERED = "1";
+                        childEnv.QWEN_SHOW_CONSOLE = (isWin && self.showConsole) ? "1" : "0";
+                        spawnOpts.env = childEnv;
+                    }
+                }
+
                 var child = self.cp.spawn(entry.pythonBin, uvicornArgs, spawnOpts);
                 self.childProcess = child;
                 self.launchedByPanel = true;
@@ -198,9 +201,11 @@
                         self.childProcess = null;
                     });
                 }
-            } catch (spawnErr) {
+            } catch (launchErr) {
                 self.starting = false;
-                callback(new Error("Failed to launch backend: " + spawnErr.message), { alreadyRunning: false, launched: false });
+                self.launchedByPanel = false;
+                self.childProcess = null;
+                callback(new Error("Failed to launch backend: " + (launchErr ? launchErr.message : "unknown error")), { alreadyRunning: false, launched: false });
                 return;
             }
 
