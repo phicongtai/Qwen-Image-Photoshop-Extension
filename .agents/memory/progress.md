@@ -49,6 +49,7 @@
 - [x] Fixed false Auto-RGBA sky cutouts and mosaic/oversharpened artifacts (`DEC-034`): switched CEP `rgbaToggle` Auto mode to send `preserve_rgba: null` for true-pixel backend detection, added area-aware `VRAM Safety Cap` relaxation (`<= 1.73 MP` native 1.5K on `ultra_low`, strict on OOM fallback), auto-selected `realesrgan-x2plus` for modest `<= 1.8x` upscales, raised Tiled Refine gate to `>= 1.45x` & `> 2.5 MP`, lowered default `tiled_refine_strength` to `0.22`, softened its prompt, and matched `preserve_rgba` across tiles.
 - [x] Fixed `global_edit` aspect stretch and residual diffusion noise (`DEC-035`): added `pad_to_aspect_rgba`/`unpad_aspect_rgba`, switched B2 relaxation to nearest-multiple snapping (`1920x804 -> 1920x800`), added `global_edit_strength=0.70` with reflect-padded `init_image` conditioning in `global_edit`, and verified via live re-render + ECC metrics.
 - [x] Added `Qwen-Image 2.1 Turbo (Q6_K)` (`qwen-image-2.1-turbo-q6k`) model preset and `model-q6k` downloader manifest entry with full preset/manifest parity tests.
+- [x] Audited and upgraded `.agents/skills/qwen-image-prompt-engineer/` to v2: added 10-point diagnostic audit (hidden `-free` negative tokens, RGBA alpha-leak guard on opaque scenes, selective material grounding & grain discipline, double-wrap avoidance), added Mode #1 (`Global Realism / 3D-to-Photo Upgrade`), and synced recommended panel settings with `Q6_K`, `global_edit_strength`, and true-pixel Auto-RGBA.
 
 ## Next Steps
 
