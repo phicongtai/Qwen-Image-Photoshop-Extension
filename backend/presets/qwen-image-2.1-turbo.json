@@ -19,6 +19,24 @@
       "extra_args": []
     },
     {
+      "id": "qwen-image-2.1-turbo-q6k",
+      "name": "Qwen-Image 2.1 Turbo (Q6_K)",
+      "diffusion_model": "qwen-image-2.1-turbo-Q6_K.gguf",
+      "llm": "Qwen3-VL-8B-Instruct-Q4_K_M.gguf",
+      "llm_vision": "mmproj-Qwen3-VL-8B-Instruct-F16.gguf",
+      "vae": "qwen_image_2.1_vae_bf16.safetensors",
+      "steps": 8,
+      "draft_steps": 8,
+      "cfg_scale": 1.0,
+      "sampler": "euler",
+      "sigmas": "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0",
+      "draft_sigmas": "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0",
+      "supports_rgba": true,
+      "rgba_prefix": "This is an RGBA image with transparency. ",
+      "rgba_suffix": " The image has alpha channel and the background is transparent.",
+      "extra_args": []
+    },
+    {
       "id": "qwen-image-2.1-turbo-q3kxl",
       "name": "Qwen-Image 2.1 Turbo (Q3_K_XL)",
       "diffusion_model": "qwen-image-2.1-turbo-Q3_K_XL.gguf",

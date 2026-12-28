@@ -22,10 +22,15 @@ def test_bundled_model_presets_match_qwen_turbo_spec() -> None:
     models = {m.id: m for m in registry.list_models()}
 
     assert "qwen-image-2.1-turbo-q4km" in models
+    assert "qwen-image-2.1-turbo-q6k" in models
     assert "qwen-image-2.1-turbo-q3kxl" in models
 
     expected_sigmas = "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0"
-    for preset_id in ("qwen-image-2.1-turbo-q4km", "qwen-image-2.1-turbo-q3kxl"):
+    for preset_id in (
+        "qwen-image-2.1-turbo-q4km",
+        "qwen-image-2.1-turbo-q6k",
+        "qwen-image-2.1-turbo-q3kxl",
+    ):
         preset = registry.get_model(preset_id)
         assert preset.sigmas == expected_sigmas
         assert preset.draft_sigmas == expected_sigmas

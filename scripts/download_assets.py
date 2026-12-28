@@ -51,6 +51,17 @@ ASSET_MANIFEST: List[AssetSpec] = [
         description="Qwen-Image-2.1-Turbo DiT denoiser (Q4_K_M, balanced quality/VRAM).",
     ),
     AssetSpec(
+        key="model_q6k",
+        component="model-q6k",
+        target_kind="models",
+        filename="qwen-image-2.1-turbo-Q6_K.gguf",
+        url=(
+            "https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF/"
+            "resolve/main/qwen-image-2.1-turbo-Q6_K.gguf"
+        ),
+        description="Qwen-Image-2.1-Turbo DiT denoiser (Q6_K, high fidelity).",
+    ),
+    AssetSpec(
         key="model_q3kxl",
         component="model-q3kxl",
         target_kind="models",
@@ -173,6 +184,7 @@ ASSET_MANIFEST: List[AssetSpec] = [
 COMPONENT_CHOICES: Tuple[str, ...] = (
     "sd-cpp",
     "model-q4km",
+    "model-q6k",
     "model-q3kxl",
     "llm",
     "mmproj",
@@ -277,7 +289,7 @@ def expand_components(raw_components: Sequence[str]) -> List[str]:
     if not expanded:
         return ["all"]
     if "all" in expanded:
-        return ["sd-cpp", "model-q4km", "model-q3kxl", "llm", "mmproj", "vae", "upscalers"]
+        return ["sd-cpp", "model-q4km", "model-q6k", "model-q3kxl", "llm", "mmproj", "vae", "upscalers"]
     seen = set()
     ordered: List[str] = []
     for comp in expanded:
