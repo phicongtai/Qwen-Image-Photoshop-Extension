@@ -210,7 +210,7 @@ if (typeof JSON !== "object") {
     }
 
     function hasDocumentTransparency(doc) {
-        /* If there is no opaque Background layer, or active layer is not background, inspect safely. */
+        /* Informational hint only; backend verifies actual exported pixel alpha via has_transparency(). */
         try {
             if (!hasBackgroundLayer(doc)) {
                 return true;

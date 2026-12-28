@@ -274,7 +274,7 @@ class FinalRequest(BaseModel):
     native_prompt_boost: bool | None = None
     mask_context_mode: MaskContextMode | None = None
     tiled_refine: bool = True
-    tiled_refine_strength: float = Field(default=0.35, ge=0.1, le=0.65)
+    tiled_refine_strength: float = Field(default=0.22, ge=0.1, le=0.65)
 
     @property
     def effective_edge_blend(self) -> bool:

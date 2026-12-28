@@ -553,8 +553,8 @@
             removeClass(rgbaWrap, "toggle-disabled");
             if (state.rgbaUserOverride !== null) {
                 rgbaCheck.checked = !!state.rgbaUserOverride;
-            } else if (state.docContext) {
-                rgbaCheck.checked = !!state.docContext.hasTransparency;
+            } else {
+                rgbaCheck.checked = false;
             }
         }
         syncCleanBgButton();
@@ -1547,7 +1547,7 @@
                 var jobId = global.QwenGenerateId ? global.QwenGenerateId("draft") : ("draft_" + String((new Date()).getTime()));
                 state.activeJobId = jobId;
 
-                var preserveRgba = (mode === "generative_expand") ? false : !!el("rgbaToggle").checked;
+                var preserveRgba = (mode === "generative_expand") ? false : state.rgbaUserOverride;
                 var payload = {
                     job_id: jobId,
                     mode: mode,
@@ -1600,6 +1600,7 @@
                         return;
                     }
                     setProgressStage("Decode", 100, "3 draft candidates ready");
+                    state.lastDraftPreserveRgba = !!res.preserve_rgba;
                     state.contextBeforePath = res.context_before_path || "";
                     state.contextMaskRect = res.context_mask_rect || null;
                     var sessionId = res.session_id || jobId;

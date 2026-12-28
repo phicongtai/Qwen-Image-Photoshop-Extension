@@ -207,6 +207,7 @@ def plan_resolution(
     draft_steps: int = 4,
     vram_safety_cap: bool = False,
     draft_tier: Literal["auto", "0.5K", "1K"] = "auto",
+    allow_area_relaxation: bool = True,
 ) -> ResolutionPlan:
     """Compute a mask-driven 4-tier resolution plan (`0.5K` -> `1K` -> `1.5K` -> `2K`).
 
@@ -268,6 +269,20 @@ def plan_resolution(
             final_w = cand_w
             final_h = cand_h
             break
+
+    if chosen_tier is None and vram_safety_cap and allow_area_relaxation:
+        safe_area_budget = int(profile.vram_safety_max_dim * profile.vram_safety_max_dim * 1.65)
+        if (crop_w * crop_h) <= safe_area_budget:
+            for tier in MODEL_RENDER_TIERS:
+                if tier.base_dim <= profile.vram_safety_max_dim or tier.base_dim > 1536:
+                    continue
+                cand_w = _snap_ceil(crop_w, _MULTIPLE, _CUSTOM_MIN_SIDE)
+                cand_h = _snap_ceil(crop_h, _MULTIPLE, _CUSTOM_MIN_SIDE)
+                if max(cand_w, cand_h) <= tier.max_side and (cand_w * cand_h) <= safe_area_budget:
+                    chosen_tier = tier
+                    final_w = cand_w
+                    final_h = cand_h
+                    break
 
     if chosen_tier is not None:
         zone: Literal["zone1_pad_to_floor", "zone2_native", "zone3_cap_and_upscale"] = (

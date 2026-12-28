@@ -1477,6 +1477,7 @@ class BackendService:
                         final_steps=final_steps,
                         draft_steps=res_plan.draft_steps,
                         vram_safety_cap=True,
+                        allow_area_relaxation=False,
                     )
                     if (fallback_plan.final_w, fallback_plan.final_h) == (
                         res_plan.final_w,
@@ -1569,6 +1570,26 @@ class BackendService:
                     upscaler = self._get_upscaler_preset(
                         req.upscaler_preset_id or session_data.get("upscaler_preset_id")
                     )
+                    if (
+                        res_plan.upscale_factor <= 1.8
+                        and upscaler.scale >= 4
+                        and (
+                            req.upscaler_preset_id is None
+                            or req.upscaler_preset_id == self.settings.default_upscaler_preset
+                        )
+                    ):
+                        try:
+                            x2_upscaler = self.registry.get_upscaler("realesrgan-x2plus")
+                        except KeyError:
+                            x2_upscaler = None
+                        if x2_upscaler is not None and (
+                            (self.settings.upscalers_dir / x2_upscaler.filename).is_file()
+                            or not (self.settings.upscalers_dir / upscaler.filename).is_file()
+                        ):
+                            _log_stage(
+                                f"UPSCALE AUTO-2X modest factor={res_plan.upscale_factor:.2f} -> {x2_upscaler.id}"
+                            )
+                            upscaler = x2_upscaler
                     _log_stage(
                         f"UPSCALE START model={upscaler.id} -> {target_w}x{target_h}"
                     )
@@ -1594,10 +1615,11 @@ class BackendService:
                     upscaled = True
                     _log_stage(f"UPSCALE DONE -> {target_w}x{target_h}")
 
-                    # Optional Pass 2 Hi-Res Tiled Refine for sharper Zone 3 architectural/fine detail.
+                    # Optional Pass 2 Hi-Res Tiled Refine for large Zone 3 masks (> 2.5 MP, >= 1.45x).
                     if (
                         req.tiled_refine
-                        and res_plan.upscale_factor >= 1.35
+                        and res_plan.upscale_factor >= 1.45
+                        and (target_w * target_h) > 2_500_000
                         and not is_asset_mode
                     ):
                         tile_overlap = 192
@@ -1618,8 +1640,8 @@ class BackendService:
                                 else prompt_for_ctx.strip()
                             )
                             refine_prompt = (
-                                "Refine and sharpen fine photographic details, crisp textures, "
-                                "and architectural edges in <image1> while strictly preserving "
+                                "Gently restore natural photographic textures and subtle fine "
+                                "details in <image1> while strictly preserving smooth surfaces, "
                                 "exact composition, geometry, lighting, and colors."
                             )
                             if clean_base:
@@ -1653,7 +1675,7 @@ class BackendService:
                                         seed=req.seed,
                                         ref_images=[tile_in],
                                         output_path=tile_out,
-                                        preserve_rgba=False,
+                                        preserve_rgba=preserve_rgba,
                                         is_draft=False,
                                         init_image=tile_in,
                                         mask_image=None,

@@ -173,6 +173,38 @@ def test_opt_in_vram_safety_cap_restricts_low_vram_tier() -> None:
     assert capped.vram_warning is None
 
 
+def test_vram_safety_cap_allows_ultrawide_15mp_native_without_upscale() -> None:
+    relaxed = plan_resolution(
+        mask_w=1920,
+        mask_h=804,
+        doc_w=1920,
+        doc_h=804,
+        profile=resolve_profile("ultra_low"),
+        base_padding_ratio=0.0,
+        vram_safety_cap=True,
+    )
+    assert relaxed.tier == "1.5K"
+    assert (relaxed.final_w, relaxed.final_h) == (1920, 832)
+    assert relaxed.zone == "zone2_native"
+    assert relaxed.needs_upscale is False
+    assert relaxed.vram_safety_cap_applied is True
+
+    strict = plan_resolution(
+        mask_w=1920,
+        mask_h=804,
+        doc_w=1920,
+        doc_h=804,
+        profile=resolve_profile("ultra_low"),
+        base_padding_ratio=0.0,
+        vram_safety_cap=True,
+        allow_area_relaxation=False,
+    )
+    assert strict.tier == "1K"
+    assert (strict.final_w, strict.final_h) == (1376, 576)
+    assert strict.zone == "zone3_cap_and_upscale"
+    assert strict.needs_upscale is True
+
+
 def test_skip_global_overview_when_mask_covers_70_percent() -> None:
     profile = resolve_profile("high")
     large = plan_resolution(mask_w=900, mask_h=800, doc_w=1000, doc_h=1000, profile=profile)

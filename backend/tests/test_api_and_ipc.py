@@ -961,3 +961,65 @@ def test_final_tiled_refine_oom_falls_back_to_esrgan_cleanly(tmp_path: Path) -> 
         assert final["tiled_refined"] is False
         assert final["width"] == w and final["height"] == h
         assert len(runner.upscale_calls) == 1
+
+
+def test_modest_upscale_auto_selects_x2plus_and_skips_tiled_refine_below_25mp(
+    tmp_path: Path,
+) -> None:
+    """Opaque 1920x1080 Zone 3 edit keeps RGBA off, auto-picks 2x upscaler, and skips Tiled Refine."""
+    settings = _make_settings(tmp_path)
+    runner = MockSDRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+
+    w, h = 1920, 1080  # 2.07 MP (> 1.73 MP relaxed budget, <= 2.5 MP refine threshold)
+    crop_arr = np.full((h, w, 4), [90, 110, 130, 255], dtype=np.uint8)
+    mask_arr = np.full((h, w), 255, dtype=np.uint8)
+    crop_path = tmp_path / "fhd_opaque_crop.png"
+    mask_path = tmp_path / "fhd_opaque_mask.png"
+    Image.fromarray(crop_arr, mode="RGBA").save(crop_path)
+    Image.fromarray(mask_arr, mode="L").save(mask_path)
+
+    with TestClient(app) as client:
+        r_draft = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "global_edit",
+                "prompt": "enhance natural stone texture",
+                "doc_w": w,
+                "doc_h": h,
+                "bbox": [0, 0, w, h],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "num_candidates": 1,
+                "base_padding_ratio": 0.0,
+                "preserve_rgba": None,
+                "vram_safety_cap": True,
+            },
+        )
+        assert r_draft.status_code == 200
+        draft = r_draft.json()
+        assert draft["preserve_rgba"] is False
+        assert draft["plan"]["needs_upscale"] is True
+        assert draft["plan"]["upscale_factor"] <= 1.8
+        assert "background is transparent" not in runner.generation_calls[0].prompt.lower()
+
+        runner.generation_calls.clear()
+        runner.upscale_calls.clear()
+        r_final = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "tiled_refine": True,
+                "edge_blend": False,
+                "mask_expand_px": 0,
+            },
+        )
+        assert r_final.status_code == 200
+        final = r_final.json()
+        assert final["upscaled"] is True
+        assert final["tiled_refined"] is False
+        assert final["preserve_rgba"] is False
+        assert len(runner.upscale_calls) == 1
+        assert runner.upscale_calls[0][2] == "realesrgan-x2plus"
+        assert len(runner.generation_calls) == 1
