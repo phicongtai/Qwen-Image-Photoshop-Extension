@@ -1002,6 +1002,8 @@ def test_modest_upscale_auto_selects_x2plus_and_skips_tiled_refine_below_25mp(
         assert draft["plan"]["needs_upscale"] is True
         assert draft["plan"]["upscale_factor"] <= 1.8
         assert "background is transparent" not in runner.generation_calls[0].prompt.lower()
+        assert runner.generation_calls[0].init_image is not None
+        assert runner.generation_calls[0].strength == 0.70
 
         runner.generation_calls.clear()
         runner.upscale_calls.clear()
@@ -1023,3 +1025,5 @@ def test_modest_upscale_auto_selects_x2plus_and_skips_tiled_refine_below_25mp(
         assert len(runner.upscale_calls) == 1
         assert runner.upscale_calls[0][2] == "realesrgan-x2plus"
         assert len(runner.generation_calls) == 1
+        assert runner.generation_calls[0].init_image is not None
+        assert runner.generation_calls[0].strength == 0.70

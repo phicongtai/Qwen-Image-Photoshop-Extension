@@ -276,8 +276,8 @@ def plan_resolution(
             for tier in MODEL_RENDER_TIERS:
                 if tier.base_dim <= profile.vram_safety_max_dim or tier.base_dim > 1536:
                     continue
-                cand_w = _snap_ceil(crop_w, _MULTIPLE, _CUSTOM_MIN_SIDE)
-                cand_h = _snap_ceil(crop_h, _MULTIPLE, _CUSTOM_MIN_SIDE)
+                cand_w = snap_multiple(crop_w, _MULTIPLE, _CUSTOM_MIN_SIDE)
+                cand_h = snap_multiple(crop_h, _MULTIPLE, _CUSTOM_MIN_SIDE)
                 if max(cand_w, cand_h) <= tier.max_side and (cand_w * cand_h) <= safe_area_budget:
                     chosen_tier = tier
                     final_w = cand_w

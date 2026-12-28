@@ -200,6 +200,7 @@ class DraftRequest(BaseModel):
     draft_tier: DraftTierOption = "auto"
     mask_expand_px: int | None = Field(default=None, ge=-1, le=64)
     smooth_edge: bool = True
+    global_edit_strength: float = Field(default=0.70, ge=0.15, le=1.0)
     width: int | None = Field(default=None, gt=0)
     height: int | None = Field(default=None, gt=0)
 
@@ -275,6 +276,7 @@ class FinalRequest(BaseModel):
     mask_context_mode: MaskContextMode | None = None
     tiled_refine: bool = True
     tiled_refine_strength: float = Field(default=0.22, ge=0.1, le=0.65)
+    global_edit_strength: float = Field(default=0.70, ge=0.15, le=1.0)
 
     @property
     def effective_edge_blend(self) -> bool:

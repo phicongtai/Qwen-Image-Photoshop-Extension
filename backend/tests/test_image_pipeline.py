@@ -911,3 +911,24 @@ def test_delta_lab_no_stain_on_inverted_bg_mask_and_no_harmonic_cliff() -> None:
     assert float(profile[5]) > 10.0
     assert float(profile[1200]) < 0.05
     assert float(np.abs(np.diff(profile)).max()) < 0.3
+
+
+def test_pad_and_unpad_aspect_rgba_preserves_exact_geometry() -> None:
+    """Reflect-padding and unpadding preserve exact aspect ratio without stretching."""
+    from backend.app.image_pipeline import pad_to_aspect_rgba, unpad_aspect_rgba
+
+    src = np.zeros((804, 1920, 4), dtype=np.uint8)
+    src[:, :, 3] = 255
+    # High-contrast centered box at exact known pixel coordinates.
+    src[200:604, 760:1160, :3] = 255
+
+    for tw, th in ((1920, 800), (1920, 832)):
+        padded, pad_box = pad_to_aspect_rgba(src, tw, th)
+        assert padded.shape == (th, tw, 4)
+        restored = unpad_aspect_rgba(padded, pad_box, 1920, 804)
+        assert restored.shape == (804, 1920, 4)
+        ys, xs = np.where(restored[:, :, 0] > 128)
+        assert abs(float(ys.min()) - 200.0) <= 1.0
+        assert abs(float(ys.max()) - 603.0) <= 1.0
+        assert abs(float(xs.min()) - 760.0) <= 1.0
+        assert abs(float(xs.max()) - 1159.0) <= 1.0

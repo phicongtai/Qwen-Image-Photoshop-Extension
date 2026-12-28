@@ -36,6 +36,7 @@ from .image_pipeline import (
     has_transparency,
     load_mask,
     load_rgba,
+    pad_to_aspect_rgba,
     prepare_global_overview,
     prepare_inpaint_mask_and_init,
     resolve_inference_expand_px,
@@ -44,6 +45,7 @@ from .image_pipeline import (
     save_rgba,
     stitch_refined_tiles,
     strip_negative_prompt_block,
+    unpad_aspect_rgba,
     wrap_prompt_with_context,
 )
 from .ipc_watcher import FileIPCWatcher
@@ -716,6 +718,18 @@ class BackendService:
                         draft_ref_images.append(overview_clean)
                     draft_ref_images.extend(extra_refs)
                     draft_strength = 1.0
+                elif req.mode == "global_edit" and resolved_crop is not None and resolved_crop.is_file():
+                    draft_global_init = session_dir / "conditioning" / "draft_global_init.png"
+                    padded_draft, _ = pad_to_aspect_rgba(
+                        resolved_crop, res_plan.draft_w, res_plan.draft_h
+                    )
+                    save_rgba(padded_draft, draft_global_init)
+                    draft_ref_images.append(draft_global_init)
+                    if overview_clean is not None:
+                        draft_ref_images.append(overview_clean)
+                    draft_ref_images.extend(extra_refs)
+                    draft_init_path = draft_global_init
+                    draft_strength = req.global_edit_strength
                 else:
                     if resolved_crop is not None and resolved_crop.is_file():
                         draft_ref_images.append(resolved_crop)
@@ -1154,6 +1168,7 @@ class BackendService:
             final_ref_images: list[Path] = []
             final_init_path: Path | None = None
             final_mask_path: Path | None = None
+            global_pad_box: tuple[int, int, int, int] | None = None
             strength: float | None = None
             prompt_for_ctx = (
                 req.prompt_override
@@ -1198,6 +1213,20 @@ class BackendService:
                     final_ref_images.append(overview_path)
                 final_ref_images.extend(extra_ref_images)
                 strength = 1.0
+            elif mode == "global_edit" and local_crop_path is not None and local_crop_path.is_file():
+                final_global_init = (
+                    final_dir / "conditioning" / f"final_seed_{req.seed}_global_init.png"
+                )
+                padded_final, global_pad_box = pad_to_aspect_rgba(
+                    local_crop_path, res_plan.final_w, res_plan.final_h
+                )
+                save_rgba(padded_final, final_global_init)
+                final_ref_images.append(final_global_init)
+                if use_overview_ref and overview_path is not None:
+                    final_ref_images.append(overview_path)
+                final_ref_images.extend(extra_ref_images)
+                final_init_path = final_global_init
+                strength = req.global_edit_strength
             else:
                 if local_crop_path is not None and local_crop_path.is_file():
                     final_ref_images.append(local_crop_path)
@@ -1528,6 +1557,25 @@ class BackendService:
                         final_ref_images.extend(extra_ref_images)
                         if not (req.strict_layout_lock and init_image != prev_init_path):
                             init_image = final_init_path
+                    elif (
+                        mode == "global_edit"
+                        and local_crop_path is not None
+                        and local_crop_path.is_file()
+                    ):
+                        final_global_safe = (
+                            final_dir / "conditioning" / f"final_seed_{req.seed}_global_safe.png"
+                        )
+                        padded_safe, global_pad_box = pad_to_aspect_rgba(
+                            local_crop_path, res_plan.final_w, res_plan.final_h
+                        )
+                        save_rgba(padded_safe, final_global_safe)
+                        final_init_path = final_global_safe
+                        final_ref_images = [final_global_safe]
+                        if use_overview_ref and overview_path is not None:
+                            final_ref_images.append(overview_path)
+                        final_ref_images.extend(extra_ref_images)
+                        if not (req.strict_layout_lock and init_image != prev_init_path):
+                            init_image = final_init_path
                     gen_req = GenerationRequest(
                         prompt=wrapped_prompt,
                         width=res_plan.final_w,
@@ -1566,6 +1614,12 @@ class BackendService:
                     target_h = res_plan.crop_h
 
                 gen_rgba = load_rgba(raw_result_path)
+                if global_pad_box is not None:
+                    if res_plan.needs_upscale:
+                        pl, pt, sw, sh = global_pad_box
+                        gen_rgba = gen_rgba[pt : pt + sh, pl : pl + sw]
+                    else:
+                        gen_rgba = unpad_aspect_rgba(gen_rgba, global_pad_box, target_w, target_h)
                 if res_plan.needs_upscale:
                     upscaler = self._get_upscaler_preset(
                         req.upscaler_preset_id or session_data.get("upscaler_preset_id")

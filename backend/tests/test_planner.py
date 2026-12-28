@@ -184,7 +184,7 @@ def test_vram_safety_cap_allows_ultrawide_15mp_native_without_upscale() -> None:
         vram_safety_cap=True,
     )
     assert relaxed.tier == "1.5K"
-    assert (relaxed.final_w, relaxed.final_h) == (1920, 832)
+    assert (relaxed.final_w, relaxed.final_h) == (1920, 800)
     assert relaxed.zone == "zone2_native"
     assert relaxed.needs_upscale is False
     assert relaxed.vram_safety_cap_applied is True

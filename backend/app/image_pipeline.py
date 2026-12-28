@@ -143,6 +143,57 @@ def exact_fit_rgba(img_rgba: np.ndarray, target_w: int, target_h: int) -> np.nda
     return out_rgba
 
 
+def pad_to_aspect_rgba(
+    img_rgba: ImageInput,
+    target_w: int,
+    target_h: int,
+) -> tuple[np.ndarray, tuple[int, int, int, int]]:
+    """Uniformly scale and reflect-pad an RGBA image to `(target_w, target_h)` without stretching."""
+    if target_w <= 0 or target_h <= 0:
+        raise ValueError("Target dimensions must be positive integers.")
+    rgba = load_rgba(img_rgba)
+    src_h, src_w = rgba.shape[:2]
+    scale = min(target_w / float(src_w), target_h / float(src_h))
+    scaled_w = max(1, min(target_w, int(round(src_w * scale))))
+    scaled_h = max(1, min(target_h, int(round(src_h * scale))))
+    resized = exact_fit_rgba(rgba, scaled_w, scaled_h)
+
+    pad_left = (target_w - scaled_w) // 2
+    pad_right = target_w - scaled_w - pad_left
+    pad_top = (target_h - scaled_h) // 2
+    pad_bottom = target_h - scaled_h - pad_top
+    if pad_left == 0 and pad_right == 0 and pad_top == 0 and pad_bottom == 0:
+        return resized, (0, 0, target_w, target_h)
+
+    border_mode = (
+        cv2.BORDER_REFLECT_101
+        if (scaled_w >= 2 and scaled_h >= 2)
+        else cv2.BORDER_REPLICATE
+    )
+    padded = cv2.copyMakeBorder(
+        resized,
+        pad_top,
+        pad_bottom,
+        pad_left,
+        pad_right,
+        borderType=border_mode,
+    )
+    return padded, (pad_left, pad_top, scaled_w, scaled_h)
+
+
+def unpad_aspect_rgba(
+    img_rgba: ImageInput,
+    pad_box: tuple[int, int, int, int],
+    target_w: int,
+    target_h: int,
+) -> np.ndarray:
+    """Crop the reflect-padded region back out and fit uniformly to `(target_w, target_h)`."""
+    rgba = load_rgba(img_rgba)
+    pad_left, pad_top, scaled_w, scaled_h = pad_box
+    cropped = rgba[pad_top : pad_top + scaled_h, pad_left : pad_left + scaled_w]
+    return exact_fit_rgba(cropped, target_w, target_h)
+
+
 def has_transparency(img_rgba: np.ndarray, threshold: int = 250) -> bool:
     """Return True if an RGBA image contains meaningful transparent pixels."""
     rgba = load_rgba(img_rgba)

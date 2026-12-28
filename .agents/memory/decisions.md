@@ -241,3 +241,11 @@
   3. **Smart 2x Upscaler**: For modest Zone 3 enlargements (`upscale_factor <= 1.8`) using the default 4x upscaler preset, automatically select `realesrgan-x2plus` when available (preventing 4x oversharpening/ringing).
   4. **Gentle Tiled Refine**: Raise Pass 2 `Hi-Res Tiled Refine` auto-activation gate to `upscale_factor >= 1.45` and `target_w * target_h > 2_500_000` (~2.5 MP), lower default `tiled_refine_strength` from `0.35` to `0.22`, soften its prompt to preserve smooth surfaces, and forward `preserve_rgba` consistently to refine tiles.
 - **Rationale**: Eliminates unintended sky transparency cutouts and foliage alpha-blue fringing on opaque documents (reproduced on `192fa9b36bf5`), and removes mosaic/oversharpened/jagged artifacts caused by chaining downscale -> 4x ESRGAN -> aggressive `0.35` tiled refine on modest Full HD frames.
+
+## DEC-035: Aspect-Preserving Pad/Crop, Nearest-Multiple Relaxation & Locked `global_edit` Strength
+- **Status**: Accepted
+- **Decision**:
+  1. Add `pad_to_aspect_rgba` (uniform scale + `cv2.BORDER_REFLECT_101` centered padding) and `unpad_aspect_rgba` (crop padded region back to exact target pixels) in `backend/app/image_pipeline.py`.
+  2. Switch B2 area-aware relaxation in `backend/app/planner.py` from `_snap_ceil` to nearest `snap_multiple` (e.g. `1920x804 -> 1920x800` instead of `1920x832`).
+  3. Add `global_edit_strength: float = 0.70` to `DraftRequest`/`FinalRequest` (`backend/app/schemas.py`) and wire `global_edit` in `backend/app/main.py` to pass the reflect-padded `init_image` + `strength` (for both Draft, Final, and OOM fallback), then unpad/crop output back to exact aspect-matched pixels before upscaling/saving.
+- **Rationale**: Eliminates the ~3.4% vertical stretch and `+7.58 px` shift measured via ECC on `5f5a7311e43a` (`1920x832 -> 1920x804`), locks pixel-accurate geometry in `global_edit`, and suppresses residual diffusion noise on flat regions (sky/walls).
