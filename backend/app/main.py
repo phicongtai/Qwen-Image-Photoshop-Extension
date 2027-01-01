@@ -754,8 +754,12 @@ class BackendService:
                     if overview_clean is not None:
                         draft_ref_images.append(overview_clean)
                     draft_ref_images.extend(extra_refs)
-                    draft_init_path = draft_global_init
-                    draft_strength = req.global_edit_strength
+                    if req.global_edit_strength < 0.99:
+                        draft_init_path = draft_global_init
+                        draft_strength = req.global_edit_strength
+                    else:
+                        draft_init_path = None
+                        draft_strength = None
                 else:
                     if resolved_crop is not None and resolved_crop.is_file():
                         draft_ref_images.append(resolved_crop)
@@ -1307,8 +1311,12 @@ class BackendService:
                 if use_overview_ref and overview_path is not None:
                     final_ref_images.append(overview_path)
                 final_ref_images.extend(extra_ref_images)
-                final_init_path = final_global_init
-                strength = req.global_edit_strength
+                if req.global_edit_strength < 0.99:
+                    final_init_path = final_global_init
+                    strength = req.global_edit_strength
+                else:
+                    final_init_path = None
+                    strength = None
             else:
                 if local_crop_path is not None and local_crop_path.is_file():
                     final_ref_images.append(local_crop_path)
@@ -1317,12 +1325,29 @@ class BackendService:
                 final_ref_images.extend(extra_ref_images)
 
             init_image: Path | None = final_init_path
+            layout_lock_cand_path: Path | None = None
             if req.strict_layout_lock:
                 for cand in session_data.get("candidates", []):
                     if int(cand.get("seed", -1)) == int(req.seed):
-                        cand_path = Path(cand["preview_path"])
-                        if cand_path.is_file():
-                            init_image = cand_path
+                        cand_path = _resolve_portable_path(
+                            cand.get("preview_path"), self.settings
+                        )
+                        if cand_path is not None and cand_path.is_file():
+                            layout_lock_cand_path = cand_path
+                            layout_lock_init = (
+                                final_dir
+                                / "conditioning"
+                                / f"final_seed_{req.seed}_layout_lock_init.png"
+                            )
+                            save_rgba(
+                                exact_fit_rgba(
+                                    load_rgba(cand_path),
+                                    res_plan.final_w,
+                                    res_plan.final_h,
+                                ),
+                                layout_lock_init,
+                            )
+                            init_image = layout_lock_init
                             strength = req.layout_lock_strength
                         break
 
@@ -1686,13 +1711,31 @@ class BackendService:
                                 _g_fb, res_plan.final_w, res_plan.final_h
                             )
                         save_rgba(padded_safe, final_global_safe)
-                        final_init_path = final_global_safe
+                        if req.global_edit_strength < 0.99:
+                            final_init_path = final_global_safe
+                        else:
+                            final_init_path = None
                         final_ref_images = [final_global_safe]
                         if use_overview_ref and overview_path is not None:
                             final_ref_images.append(overview_path)
                         final_ref_images.extend(extra_ref_images)
-                        if not (req.strict_layout_lock and init_image != prev_init_path):
+                        if not (req.strict_layout_lock and layout_lock_cand_path is not None):
                             init_image = final_init_path
+                    if req.strict_layout_lock and layout_lock_cand_path is not None:
+                        layout_lock_safe = (
+                            final_dir
+                            / "conditioning"
+                            / f"final_seed_{req.seed}_layout_lock_safe.png"
+                        )
+                        save_rgba(
+                            exact_fit_rgba(
+                                load_rgba(layout_lock_cand_path),
+                                res_plan.final_w,
+                                res_plan.final_h,
+                            ),
+                            layout_lock_safe,
+                        )
+                        init_image = layout_lock_safe
                     gen_req = GenerationRequest(
                         prompt=wrapped_prompt,
                         width=res_plan.final_w,
@@ -1883,12 +1926,15 @@ class BackendService:
                         and (has_scene_preserve_mask or mode == "global_edit")
                         and not is_expand_like
                     ):
+                        hf_strength = 0.30 if mode == "global_edit" else 0.65
+                        hf_gate_de = 12.0 if mode == "global_edit" else 22.0
                         gen_rgba = transfer_highfreq_micro_detail(
                             orig_rgba,
                             gen_rgba,
                             mask_alpha=local_mask_path if (local_mask_path and local_mask_path.is_file()) else None,
                             sigma=1.8,
-                            strength=0.65,
+                            strength=hf_strength,
+                            change_gate_delta_e=hf_gate_de,
                         )
                         _log_stage("DETAIL-RESTORE applied micro-acutance + frequency separation")
                     else:

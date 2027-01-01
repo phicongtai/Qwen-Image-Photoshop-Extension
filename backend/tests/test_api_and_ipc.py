@@ -1003,8 +1003,9 @@ def test_modest_upscale_auto_selects_x2plus_and_skips_tiled_refine_below_25mp(
         assert draft["plan"]["needs_upscale"] is True
         assert draft["plan"]["upscale_factor"] <= 1.8
         assert "background is transparent" not in runner.generation_calls[0].prompt.lower()
-        assert runner.generation_calls[0].init_image is not None
-        assert runner.generation_calls[0].strength == 0.70
+        assert len(runner.generation_calls[0].ref_images) >= 1
+        assert runner.generation_calls[0].init_image is None
+        assert runner.generation_calls[0].strength is None
 
         runner.generation_calls.clear()
         runner.upscale_calls.clear()
@@ -1026,8 +1027,9 @@ def test_modest_upscale_auto_selects_x2plus_and_skips_tiled_refine_below_25mp(
         assert len(runner.upscale_calls) == 1
         assert runner.upscale_calls[0][2] == "4x-lsdir-plus"
         assert len(runner.generation_calls) == 1
-        assert runner.generation_calls[0].init_image is not None
-        assert runner.generation_calls[0].strength == 0.70
+        assert len(runner.generation_calls[0].ref_images) >= 1
+        assert runner.generation_calls[0].init_image is None
+        assert runner.generation_calls[0].strength is None
 
 
 def test_native_1to1_canvas_snap_and_zero_resample_under_2k(tmp_path: Path) -> None:
@@ -1153,6 +1155,79 @@ def test_custom_tuning_overrides_propagate_through_draft_and_final(tmp_path: Pat
         assert f_call.cfg_scale == 2.1
         assert f_call.sampler == "dpm++2m"
         assert f_call.strength == 0.75
+
+
+def test_global_edit_explicit_strength_and_strict_layout_lock_resize(tmp_path: Path) -> None:
+    """Explicit global_edit_strength < 0.99 uses init_image, and strict_layout_lock pre-resizes draft."""
+    settings = _make_settings(tmp_path)
+    runner = MockSDRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+
+    w, h = 1920, 1080
+    crop_arr = np.full((h, w, 4), [90, 110, 130, 255], dtype=np.uint8)
+    mask_arr = np.full((h, w), 255, dtype=np.uint8)
+    crop_path = tmp_path / "ge_crop.png"
+    mask_path = tmp_path / "ge_mask.png"
+    Image.fromarray(crop_arr, mode="RGBA").save(crop_path)
+    Image.fromarray(mask_arr, mode="L").save(mask_path)
+
+    with TestClient(app) as client:
+        r_draft = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "global_edit",
+                "prompt": "transform sand into lush meadow",
+                "doc_w": w,
+                "doc_h": h,
+                "bbox": [0, 0, w, h],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "num_candidates": 1,
+                "base_padding_ratio": 0.0,
+                "render_tier": "1K",
+                "global_edit_strength": 0.70,
+            },
+        )
+        assert r_draft.status_code == 200
+        draft = r_draft.json()
+        d_call = runner.generation_calls[0]
+        assert d_call.init_image is not None
+        assert d_call.strength == 0.70
+
+        runner.generation_calls.clear()
+        r_final_explicit = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "global_edit_strength": 0.70,
+                "edge_blend": False,
+                "mask_expand_px": 0,
+            },
+        )
+        assert r_final_explicit.status_code == 200
+        f_explicit = runner.generation_calls[0]
+        assert f_explicit.init_image is not None
+        assert f_explicit.strength == 0.70
+
+        runner.generation_calls.clear()
+        r_final_lock = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "strict_layout_lock": True,
+                "layout_lock_strength": 0.60,
+                "edge_blend": False,
+                "mask_expand_px": 0,
+            },
+        )
+        assert r_final_lock.status_code == 200
+        f_lock = runner.generation_calls[0]
+        assert f_lock.init_image is not None
+        assert f_lock.strength == 0.60
+        with Image.open(f_lock.init_image) as lock_img:
+            assert lock_img.size == (draft["plan"]["final_w"], draft["plan"]["final_h"])
 
 
 def test_expand_intent_disables_auto_preserve_rgba_on_transparent_border(

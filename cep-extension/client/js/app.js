@@ -35,7 +35,7 @@
     var DEFAULT_TUNING = {
         enabled: false,
         cfgScale: 1.0,
-        globalEditStrength: 0.70,
+        globalEditStrength: 1.00,
         inpaintStrength: 1.00,
         layoutLockStrength: 0.55,
         tiledRefineStrength: 0.22,

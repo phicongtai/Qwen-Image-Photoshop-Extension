@@ -203,7 +203,7 @@ class DraftRequest(BaseModel):
     render_tier: Literal["auto", "0.5K", "1K", "1.5K", "2K"] = "auto"
     mask_expand_px: int | None = Field(default=None, ge=-1, le=64)
     smooth_edge: bool = True
-    global_edit_strength: float = Field(default=0.70, ge=0.15, le=1.0)
+    global_edit_strength: float = Field(default=1.0, ge=0.15, le=1.0)
     inpaint_strength: float = Field(default=1.0, ge=0.1, le=1.0)
     cfg_scale: float | None = Field(default=None, ge=0.5, le=10.0)
     sampler: str | None = None
@@ -283,7 +283,7 @@ class FinalRequest(BaseModel):
     mask_context_mode: MaskContextMode | None = None
     tiled_refine: bool = False
     tiled_refine_strength: float = Field(default=0.22, ge=0.1, le=0.65)
-    global_edit_strength: float = Field(default=0.70, ge=0.15, le=1.0)
+    global_edit_strength: float = Field(default=1.0, ge=0.15, le=1.0)
     inpaint_strength: float = Field(default=1.0, ge=0.1, le=1.0)
     cfg_scale: float | None = Field(default=None, ge=0.5, le=10.0)
     sampler: str | None = None
