@@ -49,6 +49,23 @@
           <button id="qpHairHighlightBtn" type="button" class="qp-pill" data-quick-prompt="hair_highlight" title="Add glossy natural hair highlights (click again to clear)">&#10023; Hair Highlight</button>
           <button id="qpHairRibbonBtn" type="button" class="qp-pill" data-quick-prompt="hair_ribbon" title="Add delicate satin hair ribbons (click again to clear)">&#10047; Hair Ribbons</button>
         </div>
+
+        <div id="editRefsBox" class="edit-refs-box">
+          <div class="card-row space-between refs-box-head">
+            <span class="mini-label-auto">Reference Inputs (<span id="refCountLabel">0</span>/<span id="refMaxLabel">10</span>)</span>
+            <span id="refSlotHint" class="ref-slot-hint">@ref1 &rarr; &lt;image3&gt;</span>
+          </div>
+          <div class="refs-toolbar">
+            <button id="addFileRefBtn" type="button" class="btn-subtle-sm">+ File</button>
+            <button id="addLayerRefBtn" type="button" class="btn-subtle-sm">+ Layer</button>
+            <button id="addSelectionRefBtn" type="button" class="btn-subtle-sm">+ Sel</button>
+            <button id="clearRefsBtn" type="button" class="btn-subtle-sm btn-ghost">Clear</button>
+          </div>
+          <div id="refTray" class="ref-tray">
+            <span class="ref-empty">Optional &mdash; Drag &amp; drop, Paste (Ctrl+V), or add</span>
+          </div>
+          <div id="refVramWarn" class="ref-vram-warn hidden">More than 3 references may increase VRAM/RAM usage on 4-6 GB GPUs.</div>
+        </div>
       </div>
 
       <!-- Create Asset (Mask-Free RGBA) Controls -->
@@ -68,14 +85,15 @@
         <div id="assetRefsWrap" class="asset-refs-box">
           <div class="card-row space-between asset-refs-head">
             <span class="mini-label-auto">Input Images (<span id="assetRefCount">0</span>/10)</span>
-            <div class="asset-refs-btns">
-              <button id="assetAddFileBtn" type="button" class="btn-subtle-sm">+ File</button>
-              <button id="assetAddLayerBtn" type="button" class="btn-subtle-sm">+ Layer</button>
-              <button id="assetClearRefsBtn" type="button" class="btn-subtle-sm btn-ghost">Clear</button>
-            </div>
+            <span id="assetRefSlotHint" class="ref-slot-hint">@ref1 &rarr; &lt;image1&gt;</span>
+          </div>
+          <div class="refs-toolbar">
+            <button id="assetAddFileBtn" type="button" class="btn-subtle-sm">+ File</button>
+            <button id="assetAddLayerBtn" type="button" class="btn-subtle-sm">+ Layer</button>
+            <button id="assetClearRefsBtn" type="button" class="btn-subtle-sm btn-ghost">Clear</button>
           </div>
           <div id="assetRefTray" class="ref-tray">
-            <span class="ref-empty">Optional &mdash; leave empty for pure Text-to-Image</span>
+            <span class="ref-empty">Optional &mdash; Drag &amp; drop, Paste (Ctrl+V), or leave empty for Txt2Img</span>
           </div>
         </div>
 
@@ -164,6 +182,34 @@
         </div>
       </div>
       <div id="activeGroupLabel" class="group-hint"></div>
+    </section>
+
+    <!-- Project Memory / Render History -->
+    <section id="historyAccordion" class="accordion-card">
+      <button id="historyAccordionBtn" type="button" class="accordion-header" aria-expanded="false">
+        <span class="accordion-title"><span id="historyChevron" class="chevron">&#9656;</span> Project History</span>
+        <span id="historySummaryPill" class="summary-pill">0 saved</span>
+      </button>
+      <div id="historyAccordionBody" class="accordion-body hidden">
+        <div class="history-toolbar">
+          <div class="history-filters">
+            <button id="historyFilterAll" type="button" class="history-filter-btn active">All</button>
+            <button id="historyFilterFinals" type="button" class="history-filter-btn">HQ</button>
+            <button id="historyFilterDrafts" type="button" class="history-filter-btn">Drafts</button>
+          </div>
+          <button id="historyClearBtn" type="button" class="btn-subtle-sm btn-ghost">Clear</button>
+        </div>
+        <div id="historyEmptyState" class="history-empty">No renders saved for this document yet.</div>
+        <div id="historyGrid" class="history-grid hidden"></div>
+        <div id="historyActionBar" class="history-action-bar hidden">
+          <div id="historySelectedMeta" class="history-selected-meta"></div>
+          <div class="history-action-btns">
+            <button id="historyRerenderBtn" type="button" class="btn-apply">Re-render</button>
+            <button id="historyRestoreSelBtn" type="button" class="btn-subtle-sm">Restore Sel</button>
+            <button id="historyInspectBtn" type="button" class="btn-subtle-sm">Inspect</button>
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- Visual Check Input Preview Card (Click any tile to zoom) -->
@@ -392,24 +438,6 @@
       </div>
     </section>
 
-    <!-- Section 2: Extra References -->
-    <section id="refsAccordion" class="accordion-card">
-      <button id="refsToggleBtn" type="button" class="accordion-header" aria-expanded="false">
-        <span class="accordion-title"><span id="refsChevron" class="chevron">&#9656;</span> Extra References (<span id="refCountLabel">0</span>/<span id="refMaxLabel">10</span>)</span>
-      </button>
-      <div id="refsDrawer" class="accordion-body hidden">
-        <div class="helper-note">Selection mask and canvas context are captured automatically. Add extra images only for reference transfer.</div>
-        <div class="refs-toolbar">
-          <button id="addLayerRefBtn" type="button" class="btn-subtle-sm">+ Layer</button>
-          <button id="addFileRefBtn" type="button" class="btn-subtle-sm">+ File</button>
-          <button id="clearRefsBtn" type="button" class="btn-subtle-sm btn-ghost">Clear</button>
-        </div>
-        <div id="refTray" class="ref-tray">
-          <span class="ref-empty">No extra references added</span>
-        </div>
-      </div>
-    </section>
-
     <!-- Section 3: Engine & Hardware -->
     <section id="engineAccordion" class="accordion-card">
       <button id="advancedToggleBtn" type="button" class="accordion-header" aria-expanded="false">
@@ -556,6 +584,7 @@
   <script src="./js/config_loader.js"></script>
   <script src="./js/ipc_client.js"></script>
   <script src="./js/backend_launcher.js"></script>
+  <script src="./js/project_memory.js"></script>
   <script src="./js/app.js"></script>
 </body>
 </html>

@@ -6,6 +6,7 @@
     var DEFAULT_PORT = 8765;
     var DEFAULT_IPC_REL = "runtime/ipc";
     var DEFAULT_WORK_REL = "runtime/jobs";
+    var DEFAULT_MEMORY_REL = "runtime/project_memory";
     var DEFAULT_POLL_INTERVAL_MS = 350;
     var DEFAULT_HTTP_TIMEOUT_MS = 300000;
     var DEFAULT_GENERATION_TIMEOUT_MS = 1800000;
@@ -204,8 +205,10 @@
 
         var ipcDirRaw = String(pick(["ipcDir", "IPC_DIR"], DEFAULT_IPC_REL));
         var workDirRaw = String(pick(["workDir", "WORK_DIR"], DEFAULT_WORK_REL));
+        var memoryDirRaw = String(pick(["memoryDir", "PROJECT_MEMORY_DIR"], DEFAULT_MEMORY_REL));
         var ipcDir = pathMod ? resolveAgainst(pathMod, projectRoot, ipcDirRaw) : ipcDirRaw;
         var workDir = pathMod ? resolveAgainst(pathMod, projectRoot, workDirRaw) : workDirRaw;
+        var memoryDir = pathMod ? resolveAgainst(pathMod, projectRoot, memoryDirRaw) : memoryDirRaw;
 
         var pythonExecutable = String(pick(["pythonExecutable", "PYTHON_EXECUTABLE"], ""));
         if (pythonExecutable && pathMod && !pathMod.isAbsolute(pythonExecutable)) {
@@ -243,6 +246,7 @@
             baseUrl: baseUrl,
             ipcDir: ipcDir,
             workDir: workDir,
+            memoryDir: memoryDir,
             pythonExecutable: pythonExecutable,
             autoLaunch: autoLaunch,
             hardwareProfile: hardwareProfile,
