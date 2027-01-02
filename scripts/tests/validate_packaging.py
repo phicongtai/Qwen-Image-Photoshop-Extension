@@ -26,6 +26,8 @@ from typing import Callable, Dict, List, Tuple
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 
 OWNED_FILES: List[str] = [
+    "setup.ps1",
+    "setup.bat",
     "scripts/setup_portable.ps1",
     "scripts/install_cep_windows.ps1",
     "scripts/download_assets.py",
@@ -37,6 +39,7 @@ OWNED_FILES: List[str] = [
 ]
 
 PS_FILES: List[str] = [
+    "setup.ps1",
     "scripts/setup_portable.ps1",
     "scripts/install_cep_windows.ps1",
 ]
@@ -153,8 +156,10 @@ def _check_python_scripts(errors: List[str]) -> None:
     if dl_path.is_file():
         for args in (
             ["--list"],
+            ["--dry-run", "--component", "all", "--backend", "auto"],
             ["--dry-run", "--component", "all", "--backend", "cuda"],
             ["--dry-run", "--component", "sd-cpp,model-q6k", "--backend", "vulkan"],
+            ["--dry-run", "--check-updates", "--component", "sd-cpp", "--backend", "auto"],
         ):
             proc = subprocess.run(
                 [sys.executable, str(dl_path), *args],
@@ -170,12 +175,18 @@ def _check_python_scripts(errors: List[str]) -> None:
 
 def _check_batch_launcher(errors: List[str]) -> None:
     bat_path = REPO_ROOT / "scripts/start_backend.bat"
-    if not bat_path.is_file():
-        return
-    text = bat_path.read_text(encoding="utf-8")
-    for token in ("%~dp0..", ".venv", "uvicorn", "app.main:app", "--app-dir", "BACKEND_HOST", "BACKEND_PORT"):
-        if token not in text:
-            errors.append(f"[BAT] scripts/start_backend.bat missing expected token: {token}")
+    if bat_path.is_file():
+        text = bat_path.read_text(encoding="utf-8")
+        for token in ("%~dp0..", ".venv", "uvicorn", "app.main:app", "--app-dir", "BACKEND_HOST", "BACKEND_PORT"):
+            if token not in text:
+                errors.append(f"[BAT] scripts/start_backend.bat missing expected token: {token}")
+
+    setup_bat_path = REPO_ROOT / "setup.bat"
+    if setup_bat_path.is_file():
+        setup_text = setup_bat_path.read_text(encoding="utf-8")
+        for token in ("%~dp0setup.ps1", "-ExecutionPolicy Bypass", "ERRORLEVEL", "pause"):
+            if token not in setup_text:
+                errors.append(f"[BAT] setup.bat missing expected token: {token}")
 
 
 def _check_dockerfile(errors: List[str]) -> None:
