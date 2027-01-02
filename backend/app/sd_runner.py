@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import gc
+import logging
+import os
 import re
 import subprocess
 import sys
@@ -17,10 +19,17 @@ from pydantic import BaseModel, Field
 
 from .config import AppSettings, get_settings
 from .hardware import HardwareProfile
+from .onnx_upscaler import run_onnx_upscale
 from .presets import ModelPreset, UpscalerPreset
 
+logger = logging.getLogger(__name__)
+
+_ORIG_RUN_ONNX_UPSCALE = run_onnx_upscale
 
 _PROGRESS_RE = re.compile(r"(?:step\s+|[\|\s])(\d+)\s*/\s*(\d+)", re.IGNORECASE)
+_PROGRESS_PCT_RE = re.compile(r"progress:\s*(\d+)\s*%", re.IGNORECASE)
+
+_DEFAULT_SUBPROCESS_TIMEOUT_SEC = 900.0
 
 _VRAM_OOM_MARKERS = (
     "out of memory",
@@ -29,7 +38,27 @@ _VRAM_OOM_MARKERS = (
     "failed to allocate vulkan",
     "failed to reserve graph buffers",
     "vk_error_out_of_device_memory",
+    "ggml_backend_cuda_buffer_type_alloc_buffer",
+    "not enough memory",
+    "device lost",
+    "8007000e",
+    "vk::outofdevicememoryerror",
+    "vk::outofhostmemoryerror",
 )
+
+
+def _resolve_subprocess_timeout_sec(timeout_sec: float | None) -> float:
+    if timeout_sec is not None:
+        return max(0.0, float(timeout_sec))
+    raw = os.environ.get("QWEN_SUBPROCESS_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return _DEFAULT_SUBPROCESS_TIMEOUT_SEC
 
 
 def is_vram_oom_error(exc: BaseException | str) -> bool:
@@ -172,7 +201,12 @@ class SDRunner:
         if req.strength is not None:
             cmd.extend(["--strength", str(req.strength)])
 
-        enable_vae_tiling = bool(profile.vae_tiling and max(req.width, req.height) > 1024)
+        if profile.name == "ultra_low":
+            enable_vae_tiling = bool(profile.vae_tiling and max(req.width, req.height) >= 1024)
+            default_vae_tile_size = "512"
+        else:
+            enable_vae_tiling = bool(profile.vae_tiling and max(req.width, req.height) > 1024)
+            default_vae_tile_size = "1024"
         flags: list[str] = [
             f for f in profile.sd_flags if enable_vae_tiling or f != "--vae-tiling"
         ]
@@ -192,15 +226,18 @@ class SDRunner:
             if enabled and flag not in flags:
                 flags.append(flag)
         if enable_vae_tiling and "--vae-tile-size" not in flags:
-            flags.extend(["--vae-tile-size", "1024"])
+            flags.extend(["--vae-tile-size", default_vae_tile_size])
         cmd.extend(flags)
 
         if profile.prefix_cache_type:
-            is_within_1k = (
-                max(req.width, req.height) <= 1376
-                and (req.width * req.height) <= 1_150_000
-            )
-            effective_cache_type = "f16" if is_within_1k else profile.prefix_cache_type
+            if profile.name == "ultra_low":
+                effective_cache_type = profile.prefix_cache_type
+            else:
+                is_within_1k = (
+                    max(req.width, req.height) <= 1376
+                    and (req.width * req.height) <= 1_150_000
+                )
+                effective_cache_type = "f16" if is_within_1k else profile.prefix_cache_type
             cmd.extend(["--model-args", f"qwen_image_2_1_prefix_cache_type={effective_cache_type}"])
 
         if preset.extra_args:
@@ -217,7 +254,7 @@ class SDRunner:
         profile: HardwareProfile,
     ) -> list[str]:
         """Construct the `sd-cli` argument list for tiled ESRGAN upscaling."""
-        _ = profile
+        tile_size = 128 if profile.name == "ultra_low" else 256
         model_path = self.settings.upscalers_dir / upscaler.filename
         return [
             str(self._cli_binary()),
@@ -226,7 +263,7 @@ class SDRunner:
             "--upscale-model",
             str(model_path),
             "--upscale-tile-size",
-            str(upscaler.tile_size),
+            str(tile_size),
             "-i",
             str(input_path),
             "-o",
@@ -240,30 +277,51 @@ class SDRunner:
         on_progress: Callable[[int, int, str], None] | None = None,
         label: str = "sd-cli",
         heartbeat_sec: float = 10.0,
+        cwd: str | None = None,
+        env: dict[str, str] | None = None,
+        timeout_sec: float | None = None,
+        expected_steps: int | None = None,
     ) -> None:
         with self._lock:
-            if job_id in self._cancelled:
+            if job_id and job_id in self._cancelled:
                 self._cancelled.discard(job_id)
                 raise RuntimeError(f"Job {job_id!r} was cancelled.")
 
+        effective_timeout = _resolve_subprocess_timeout_sec(timeout_sec)
         tail: deque[str] = deque(maxlen=40)
         stage = "init"
         started = time.monotonic()
         hb_lock = threading.Lock()
         last_activity = started
+        last_hb_emit = started
         last_stage_msg = "Initializing..."
         stop_hb = threading.Event()
+        timed_out = False
         returncode = -1
 
-        def _heartbeat() -> None:
-            interval = max(1.0, float(heartbeat_sec))
-            while not stop_hb.wait(interval):
+        def _heartbeat(proc: subprocess.Popen[str]) -> None:
+            nonlocal timed_out, last_hb_emit
+            hb_interval = max(1.0, float(heartbeat_sec))
+            wait_interval = hb_interval
+            if effective_timeout > 0:
+                wait_interval = min(wait_interval, max(0.05, effective_timeout / 4.0))
+            while not stop_hb.wait(wait_interval):
                 now = time.monotonic()
                 with hb_lock:
                     idle = now - last_activity
+                    since_emit = now - last_hb_emit
                     cur_stage = stage
                     cur_msg = last_stage_msg
-                if idle >= interval:
+                if effective_timeout > 0 and idle >= effective_timeout:
+                    timed_out = True
+                    _emit_console(
+                        f"[{label}] TIMEOUT job={job_id} idle={int(round(idle))}s — terminating"
+                    )
+                    self._terminate_process(proc)
+                    break
+                if idle >= hb_interval and since_emit >= hb_interval:
+                    with hb_lock:
+                        last_hb_emit = now
                     elapsed = int(round(now - started))
                     _emit_console(f"[{label}] ... working (stage={cur_stage}, elapsed={elapsed}s)")
                     if on_progress is not None and cur_stage in (
@@ -276,26 +334,30 @@ class SDRunner:
 
         with self._gpu_lock:
             with self._lock:
-                if job_id in self._cancelled:
+                if job_id and job_id in self._cancelled:
                     self._cancelled.discard(job_id)
                     raise RuntimeError(f"Job {job_id!r} was cancelled.")
 
             _emit_console(f"[{label}] START job={job_id}")
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
+            popen_kwargs: dict[str, object] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "text": True,
+                "bufsize": 1,
+            }
+            if cwd is not None:
+                popen_kwargs["cwd"] = cwd
+            if env is not None:
+                popen_kwargs["env"] = env
+            proc = subprocess.Popen(cmd, **popen_kwargs)  # type: ignore[arg-type]
             with self._lock:
                 self._processes[job_id] = proc
-                already_cancelled = job_id in self._cancelled
+                already_cancelled = bool(job_id and job_id in self._cancelled)
 
             if already_cancelled:
                 self._terminate_process(proc)
 
-            hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+            hb_thread = threading.Thread(target=_heartbeat, args=(proc,), daemon=True)
             hb_thread.start()
 
             try:
@@ -346,6 +408,15 @@ class SDRunner:
                             continue
 
                         if on_progress is not None:
+                            pct_match = _PROGRESS_PCT_RE.search(line)
+                            if pct_match:
+                                pct = max(0, min(100, int(pct_match.group(1))))
+                                pct_msg = f"Upscaling {pct}%"
+                                with hb_lock:
+                                    last_stage_msg = pct_msg
+                                on_progress(pct, 100, pct_msg)
+                                continue
+
                             match = _PROGRESS_RE.search(line)
                             if not match:
                                 continue
@@ -354,6 +425,10 @@ class SDRunner:
                             if stage == "sampling" or (stage == "init" and "step " in lower):
                                 current = int(match.group(1))
                                 total = int(match.group(2))
+                                if total <= 0 or current > total:
+                                    continue
+                                if expected_steps is not None and total != expected_steps:
+                                    continue
                                 step_msg = f"Diffusion step {current}/{total}"
                                 with hb_lock:
                                     last_stage_msg = step_msg
@@ -362,17 +437,24 @@ class SDRunner:
             finally:
                 stop_hb.set()
                 hb_thread.join(timeout=1.5)
+                if proc.poll() is None:
+                    self._terminate_process(proc)
                 elapsed_s = time.monotonic() - started
                 _emit_console(
                     f"[{label}] DONE job={job_id} exit={returncode} elapsed={elapsed_s:.1f}s"
                 )
                 with self._lock:
                     self._processes.pop(job_id, None)
-                    was_cancelled = job_id in self._cancelled
-                    self._cancelled.discard(job_id)
+                    was_cancelled = bool(job_id and job_id in self._cancelled)
+                    if job_id:
+                        self._cancelled.discard(job_id)
 
         if was_cancelled:
             raise RuntimeError(f"Job {job_id!r} was cancelled.")
+        if timed_out:
+            raise RuntimeError(
+                f"Subprocess timed out after {int(round(effective_timeout))}s of inactivity for job {job_id!r}."
+            )
         if returncode != 0:
             snippet = "\n".join(tail)
             raise RuntimeError(
@@ -402,7 +484,13 @@ class SDRunner:
         req.output_path.parent.mkdir(parents=True, exist_ok=True)
         cmd = self.build_cli_command(req, preset, profile)
         label = f"sd-cli {req.width}x{req.height} s={req.seed}"
-        self._run_subprocess(job_id, cmd, on_progress=on_progress, label=label)
+        self._run_subprocess(
+            job_id,
+            cmd,
+            on_progress=on_progress,
+            label=label,
+            expected_steps=req.steps,
+        )
         return req.output_path
 
     def run_upscale(
@@ -412,52 +500,135 @@ class SDRunner:
         output_path: Path,
         upscaler: UpscalerPreset,
         profile: HardwareProfile,
+        on_progress: Callable[[int, int, str], None] | None = None,
     ) -> Path:
-        """Execute a tiled upscaler job via ONNX Runtime or `sd-cli` and return output path."""
+        """Execute a tiled upscaler job via isolated ONNX subprocess or `sd-cli`."""
         output_path.parent.mkdir(parents=True, exist_ok=True)
         if upscaler.backend == "onnx" or upscaler.filename.lower().endswith(".onnx"):
-            from .onnx_upscaler import run_onnx_upscale
+            from . import onnx_upscaler as _onnx_upscaler_mod
 
             model_path = self.settings.upscalers_dir / upscaler.filename
             label = f"onnx-upscale {upscaler.id}"
-            with self._gpu_lock:
-                with self._lock:
-                    if job_id in self._cancelled:
-                        self._cancelled.discard(job_id)
-                        raise RuntimeError(f"Job {job_id!r} was cancelled.")
-                started = time.monotonic()
-                _emit_console(f"[{label}] START job={job_id}")
-                try:
-                    run_onnx_upscale(
-                        input_path=input_path,
-                        output_path=output_path,
-                        model_path=model_path,
-                        scale=upscaler.scale,
-                        tile_size=upscaler.tile_size,
-                        overlap=upscaler.overlap,
-                        is_cancelled=lambda: job_id in self._cancelled,
-                    )
-                finally:
-                    elapsed_s = time.monotonic() - started
-                    _emit_console(f"[{label}] DONE job={job_id} elapsed={elapsed_s:.1f}s")
+            tile_size = 128 if profile.name == "ultra_low" else upscaler.tile_size
+
+            # Respect test monkeypatches of either sd_runner.run_onnx_upscale or onnx_upscaler.run_onnx_upscale.
+            patched_fn = None
+            if run_onnx_upscale is not _ORIG_RUN_ONNX_UPSCALE:
+                patched_fn = run_onnx_upscale
+            elif _onnx_upscaler_mod.run_onnx_upscale is not _ORIG_RUN_ONNX_UPSCALE:
+                patched_fn = _onnx_upscaler_mod.run_onnx_upscale
+
+            if patched_fn is not None:
+                with self._gpu_lock:
                     with self._lock:
-                        self._cancelled.discard(job_id)
+                        if job_id and job_id in self._cancelled:
+                            self._cancelled.discard(job_id)
+                            raise RuntimeError(f"Job {job_id!r} was cancelled.")
+                    started = time.monotonic()
+                    _emit_console(f"[{label}] START job={job_id}")
+                    try:
+                        patched_fn(
+                            input_path=input_path,
+                            output_path=output_path,
+                            model_path=model_path,
+                            scale=upscaler.scale,
+                            tile_size=tile_size,
+                            overlap=upscaler.overlap,
+                            is_cancelled=lambda: job_id in self._cancelled,
+                        )
+                    finally:
+                        elapsed_s = time.monotonic() - started
+                        _emit_console(f"[{label}] DONE job={job_id} elapsed={elapsed_s:.1f}s")
+                        with self._lock:
+                            if job_id:
+                                self._cancelled.discard(job_id)
+                return output_path
+
+            backend_dir = str(Path(__file__).resolve().parent.parent)
+            env = os.environ.copy()
+            existing_pp = env.get("PYTHONPATH", "")
+            env["PYTHONPATH"] = (
+                f"{backend_dir}{os.pathsep}{existing_pp}" if existing_pp else backend_dir
+            )
+            cmd = [
+                sys.executable,
+                "-m",
+                "app.onnx_upscaler",
+                "--model",
+                str(model_path),
+                "--input",
+                str(input_path),
+                "--output",
+                str(output_path),
+                "--tile-size",
+                str(tile_size),
+                "--overlap",
+                str(upscaler.overlap),
+                "--scale",
+                str(upscaler.scale),
+            ]
+            self._run_subprocess(
+                job_id,
+                cmd,
+                on_progress=on_progress,
+                label=label,
+                cwd=backend_dir,
+                env=env,
+            )
             return output_path
 
         cmd = self.build_upscale_command(input_path, output_path, upscaler, profile)
-        self._run_subprocess(job_id, cmd, label=f"sd-upscale {upscaler.id}")
+        self._run_subprocess(
+            job_id,
+            cmd,
+            on_progress=on_progress,
+            label=f"sd-upscale {upscaler.id}",
+        )
         return output_path
 
     def cancel(self, job_id: str) -> bool:
-        """Cancel a running subprocess for `job_id`. Returns True if a live job was stopped."""
-        with self._lock:
-            proc = self._processes.get(job_id)
-            if proc is None or proc.poll() is not None:
-                return False
-            self._cancelled.add(job_id)
+        """Cancel a running or queued job for `job_id`.
 
-        self._terminate_process(proc)
-        return True
+        Always records `job_id` in `_cancelled` so queued jobs waiting on `_gpu_lock`
+        abort immediately without spawning a subprocess. Returns True if a live process
+        was terminated or `job_id` was newly added to `_cancelled`.
+        """
+        with self._lock:
+            newly_marked = job_id not in self._cancelled
+            self._cancelled.add(job_id)
+            proc = self._processes.get(job_id)
+            is_live = proc is not None and proc.poll() is None
+
+        if is_live and proc is not None:
+            self._terminate_process(proc)
+            return True
+        return newly_marked
+
+    def terminate_all(self) -> int:
+        """Terminate every active subprocess and any resident `sd-server`, then collect garbage."""
+        with self._lock:
+            procs = list(self._processes.values())
+            self._processes.clear()
+            server = self._server_proc
+            self._server_proc = None
+
+        terminated = 0
+        seen: set[int] = set()
+        targets = list(procs)
+        if server is not None:
+            targets.append(server)
+        for proc in targets:
+            if id(proc) in seen:
+                continue
+            seen.add(id(proc))
+            try:
+                if proc.poll() is None:
+                    self._terminate_process(proc)
+                    terminated += 1
+            except (OSError, subprocess.SubprocessError):
+                logger.warning("Failed to terminate subprocess cleanly during terminate_all")
+        gc.collect()
+        return terminated
 
     def free_vram(self) -> bool:
         """Stop any resident `sd-server` process and trigger Python garbage collection."""

@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 import re
 from typing import Any, Literal
 
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 ImageInput = Path | str | np.ndarray | Image.Image
 
@@ -457,6 +457,12 @@ def _is_inverted_background_mask(mask: np.ndarray) -> bool:
     )
     border_ratio = float(np.mean(border)) if border.size > 0 else 0.0
     return border_ratio >= 0.35
+
+
+def is_inverted_background_mask(mask_alpha: ImageInput) -> bool:
+    """Public helper returning True when a large mask hugs the canvas perimeter around a subject."""
+    mask = load_mask(mask_alpha)
+    return _is_inverted_background_mask(mask)
 
 
 def _solve_harmonic_field(
@@ -1025,6 +1031,28 @@ def is_expand_intent(prompt: str) -> bool:
     return bool(_EXPAND_INTENT_RE.search(prompt))
 
 
+_BACKGROUND_CLEANUP_RE = re.compile(
+    r"\b(?:"
+    r"background\s+clutter|"
+    r"clean(?:\s+up)?\s+(?:the\s+|all\s+)?background|"
+    r"authentic\s+background|"
+    r"continuous\s+(?:authentic\s+)?background|"
+    r"light\s+stands?|"
+    r"softbox(?:es)?|"
+    r"studio\s+gear|"
+    r"unrelated\s+bystanders?"
+    r")\b|dọn\s+(?:sạch\s+)?(?:lại\s+)?(?:background|nền)",
+    re.IGNORECASE,
+)
+
+
+def is_background_cleanup_intent(prompt: str) -> bool:
+    """Return True when the prompt cleans clutter from the existing background in place."""
+    if not prompt or not prompt.strip():
+        return False
+    return bool(_BACKGROUND_CLEANUP_RE.search(prompt))
+
+
 def is_inplace_retouch_intent(prompt: str) -> bool:
     """Return True when the prompt modifies visible subject/clothing/hair/line details in place."""
     if not prompt or not prompt.strip():
@@ -1047,6 +1075,7 @@ def resolve_mask_context_mode(
     mask_coverage: float,
     prompt: str,
     mode: str = "generative_fill",
+    is_inverted_bg: bool = False,
 ) -> Literal["preserve_scene", "gray_hole"]:
     """Resolve whether `<image1>` should keep the original scene or mask with a gray hole."""
     norm = (requested_mode or "auto").strip().lower()
@@ -1054,9 +1083,13 @@ def resolve_mask_context_mode(
         return "preserve_scene"
     if norm == "gray_hole":
         return "gray_hole"
-    if mode == "generative_expand" or is_expand_intent(prompt):
+    if is_expand_intent(prompt):
         return "gray_hole"
-    if is_inplace_retouch_intent(prompt):
+    if is_inplace_retouch_intent(prompt) or is_background_cleanup_intent(prompt):
+        return "preserve_scene"
+    if mode == "generative_expand":
+        return "gray_hole"
+    if is_inverted_bg:
         return "preserve_scene"
     if is_object_removal_prompt(prompt):
         if is_remove_intent(prompt) or float(mask_coverage) < 0.70:
@@ -1350,8 +1383,8 @@ def stitch_refined_tiles(
         return base.copy()
 
     h, w = base.shape[:2]
-    acc_rgb = np.zeros((h, w, 3), dtype=np.float64)
-    acc_w = np.zeros((h, w), dtype=np.float64)
+    acc_rgb = np.zeros((h, w, 3), dtype=np.float32)
+    acc_w = np.zeros((h, w), dtype=np.float32)
 
     for box, tile_src in tiles_and_boxes:
         x1, y1, x2, y2 = (int(box[0]), int(box[1]), int(box[2]), int(box[3]))
@@ -1369,8 +1402,8 @@ def stitch_refined_tiles(
 
         wx = _cosine_ramp_1d(tw, x1 > 0, x2 < w, overlap)
         wy = _cosine_ramp_1d(th, y1 > 0, y2 < h, overlap)
-        w2d = wy[:, None] * wx[None, :]
-        acc_rgb[y1:y2, x1:x2] += tile_rgb.astype(np.float64) * w2d[:, :, None]
+        w2d = (wy[:, None] * wx[None, :]).astype(np.float32, copy=False)
+        acc_rgb[y1:y2, x1:x2] += tile_rgb.astype(np.float32, copy=False) * w2d[:, :, None]
         acc_w[y1:y2, x1:x2] += w2d
 
     out = base.copy()
@@ -1723,6 +1756,126 @@ _NEGATIVE_BLOCK_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+_REF_ALIAS_RE = re.compile(
+    r"(?<!\w)(?:@ref(\d+)\b|\[ref(\d+)\])",
+    re.IGNORECASE,
+)
+
+_REF_ROLE_TEMPLATES: dict[str, str] = {
+    "object": "Place or match the exact object, shape, and surface details from user reference <image{idx}> inside {target}.",
+    "outfit": "Transfer the clothing design, silhouette, fabric pattern, and colors from user reference <image{idx}> onto the subject inside {target}.",
+    "face": "Preserve the exact facial features, expression proportions, and identity from user reference <image{idx}> inside {target}.",
+    "hair": "Match the hairstyle, flow, length, and color from user reference <image{idx}> inside {target}.",
+    "style": "Match the color palette, lighting mood, and rendering style of user reference <image{idx}>.",
+    "texture": "Apply the surface material, weave, and micro-texture from user reference <image{idx}> inside {target}.",
+    "background": "Draw the background environment, perspective, and mood from user reference <image{idx}> inside {target}.",
+}
+
+
+def prepare_reference_image(
+    src_path: Path | str,
+    out_path: Path | str,
+    max_side: int = 1024,
+) -> Path:
+    """Normalize EXIF orientation, preserve meaningful alpha, and downscale a reference PNG."""
+    src = Path(src_path)
+    out = Path(out_path)
+    limit = max(64, int(max_side))
+
+    with Image.open(src) as opened:
+        img = ImageOps.exif_transpose(opened)
+        has_alpha_channel = img.mode in ("RGBA", "LA", "PA") or "transparency" in img.info
+        keep_rgba = False
+        if has_alpha_channel:
+            rgba = img.convert("RGBA")
+            alpha_extrema = rgba.getchannel("A").getextrema()
+            if alpha_extrema[0] < 255:
+                keep_rgba = True
+                img = rgba
+            else:
+                img = rgba.convert("RGB")
+        else:
+            img = img.convert("RGB")
+
+        w, h = img.size
+        longest = max(w, h)
+        if longest > limit:
+            scale = float(limit) / float(longest)
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            img = img.resize((new_w, new_h), resample=Image.Resampling.LANCZOS)
+
+        out.parent.mkdir(parents=True, exist_ok=True)
+        img.save(out, format="PNG")
+    return out
+
+
+def resolve_ref_aliases(prompt: str, first_ref_index: int, ref_count: int) -> str:
+    """Replace `@refN` / `[refN]` tokens with 1-based `<imageK>` slots when in range."""
+    if not prompt or ref_count <= 0:
+        return prompt
+
+    def _replace(match: re.Match[str]) -> str:
+        raw_num = match.group(1) or match.group(2)
+        if raw_num is None:
+            return match.group(0)
+        idx = int(raw_num)
+        if 1 <= idx <= ref_count:
+            return f"<image{first_ref_index + idx - 1}>"
+        return match.group(0)
+
+    return _REF_ALIAS_RE.sub(_replace, prompt)
+
+
+def _format_extra_ref_instructions(
+    first_idx: int,
+    extra_ref_count: int,
+    extra_ref_roles: Sequence[str] | None,
+    base_prompt: str,
+    target_phrase: str,
+) -> str:
+    """Build concise, role-aware instructions for user-supplied reference images."""
+    if extra_ref_count <= 0:
+        return ""
+
+    roles: list[str] = []
+    for i in range(extra_ref_count):
+        raw_role = (
+            str(extra_ref_roles[i]).strip().lower()
+            if extra_ref_roles is not None and i < len(extra_ref_roles)
+            else "auto"
+        )
+        roles.append(raw_role if raw_role in _REF_ROLE_TEMPLATES else "auto")
+
+    last_idx = first_idx + extra_ref_count - 1
+    all_auto = all(role == "auto" for role in roles)
+    any_mentioned = any(
+        f"<image{first_idx + i}>" in base_prompt for i in range(extra_ref_count)
+    )
+
+    if all_auto and not any_mentioned:
+        if extra_ref_count == 1:
+            return f"Incorporate visual details from <image{first_idx}> naturally inside {target_phrase}."
+        return (
+            f"Incorporate visual details from <image{first_idx}> through "
+            f"<image{last_idx}> naturally inside {target_phrase}."
+        )
+
+    clauses: list[str] = []
+    for i, role in enumerate(roles):
+        img_idx = first_idx + i
+        tag = f"<image{img_idx}>"
+        if role == "auto":
+            if tag in base_prompt:
+                continue
+            clauses.append(
+                f"Incorporate visual details from user reference {tag} naturally inside {target_phrase}."
+            )
+        else:
+            template = _REF_ROLE_TEMPLATES[role]
+            clauses.append(template.format(idx=img_idx, target=target_phrase))
+    return " ".join(clauses)
+
 
 def strip_negative_prompt_block(prompt: str) -> str:
     """Strip trailing negative-prompt blocks that backfire at `cfg=1.0` Turbo sampling."""
@@ -1745,17 +1898,47 @@ def wrap_prompt_with_context(
     has_scene_preserve_mask: bool = False,
     has_overview_ref: bool = False,
     extra_ref_count: int = 0,
+    extra_ref_roles: Sequence[str] | None = None,
     native_prompt_boost: bool = True,
 ) -> str:
     """Build a Qwen-Image-2.1-Turbo Work-Order prompt with `<image1>`/`<image2>` roles and RGBA framing."""
     base = prompt.strip()
     if native_prompt_boost and base:
         base = strip_negative_prompt_block(base)
+    first_ref_idx = (
+        1
+        if mode in ("create_asset", "text_to_image")
+        else (3 if has_overview_ref else 2)
+    )
+    if extra_ref_count > 0 and base:
+        base = resolve_ref_aliases(base, first_ref_idx, extra_ref_count)
+
+    def _overview_clause() -> str:
+        hint_clause = f" (target region is {spatial_hint})" if spatial_hint else ""
+        if extra_ref_count > 0:
+            return (
+                "Use <image2> strictly as global scene lighting, palette, and "
+                f"environment context of the original photo{hint_clause}; <image2> is "
+                "NOT a user reference input, so do not copy subjects or objects from <image2>."
+            )
+        return (
+            "Use <image2> strictly to understand overall scene lighting, palette, and "
+            f"environment context{hint_clause}; do not copy unrelated people or foreground "
+            "subjects from <image2>."
+        )
+
+    has_explicit_roles = bool(
+        extra_ref_roles
+        and any(str(r).strip().lower() in _REF_ROLE_TEMPLATES for r in extra_ref_roles[:extra_ref_count])
+    )
     use_hole_ref = bool(has_masked_hole_ref or has_mask_ref)
     parts: list[str] = []
 
     if mode == "create_asset":
-        if extra_ref_count == 1 and "<image1>" not in base:
+        any_ref_tag_in_base = any(
+            f"<image{first_ref_idx + i}>" in base for i in range(extra_ref_count)
+        )
+        if extra_ref_count == 1 and not has_explicit_roles and not any_ref_tag_in_base:
             if native_prompt_boost:
                 parts.append(
                     f"Using <image1> as reference, {base}. Preserve key subject identity and "
@@ -1769,7 +1952,7 @@ def wrap_prompt_with_context(
                     if base
                     else "Using <image1> as reference."
                 )
-        elif extra_ref_count > 1 and "<image1>" not in base:
+        elif extra_ref_count > 1 and not has_explicit_roles and not any_ref_tag_in_base:
             if native_prompt_boost:
                 parts.append(
                     f"Using reference images <image1> through <image{extra_ref_count}>, {base}. "
@@ -1783,14 +1966,25 @@ def wrap_prompt_with_context(
                     if base
                     else f"Combine reference images <image1> through <image{extra_ref_count}>."
                 )
-        elif base:
-            if native_prompt_boost:
-                parts.append(
-                    f"{base}. Centered clean subject, crisp silhouette edges, balanced studio "
-                    "lighting, cohesive fine detail."
-                )
-            else:
-                parts.append(base)
+        else:
+            if base:
+                if native_prompt_boost:
+                    sep = "" if base[-1] in ".!?" else "."
+                    parts.append(
+                        f"{base}{sep} Centered clean subject, crisp silhouette edges, balanced studio "
+                        "lighting, cohesive fine detail."
+                    )
+                else:
+                    parts.append(base)
+            ref_clause = _format_extra_ref_instructions(
+                first_ref_idx,
+                extra_ref_count,
+                extra_ref_roles,
+                base,
+                target_phrase="the generated subject",
+            )
+            if ref_clause:
+                parts.append(ref_clause)
     elif use_hole_ref:
         if mode == "generative_expand":
             if not base or is_remove_intent(base):
@@ -1873,26 +2067,17 @@ def wrap_prompt_with_context(
                 )
 
         if has_overview_ref:
-            hint_clause = f" (target region is {spatial_hint})" if spatial_hint else ""
-            parts.append(
-                "Use <image2> strictly to understand overall scene lighting, palette, and "
-                f"environment context{hint_clause}; do not copy unrelated people or foreground "
-                "subjects from <image2>."
-            )
+            parts.append(_overview_clause())
 
-        if extra_ref_count > 0:
-            first_idx = 3 if has_overview_ref else 2
-            if extra_ref_count == 1:
-                parts.append(
-                    f"Incorporate visual details from <image{first_idx}> naturally inside the "
-                    "edited region."
-                )
-            else:
-                last_idx = first_idx + extra_ref_count - 1
-                parts.append(
-                    f"Incorporate visual details from <image{first_idx}> through "
-                    f"<image{last_idx}> naturally inside the edited region."
-                )
+        ref_clause = _format_extra_ref_instructions(
+            first_ref_idx,
+            extra_ref_count,
+            extra_ref_roles,
+            base,
+            target_phrase="the edited region",
+        )
+        if ref_clause:
+            parts.append(ref_clause)
     elif has_scene_preserve_mask:
         if native_prompt_boost:
             if base:
@@ -1915,45 +2100,58 @@ def wrap_prompt_with_context(
             )
 
         if has_overview_ref:
-            hint_clause = f" (target region is {spatial_hint})" if spatial_hint else ""
-            parts.append(
-                "Use <image2> strictly to understand overall scene lighting, palette, and "
-                f"environment context{hint_clause}; do not copy unrelated people or foreground "
-                "subjects from <image2>."
-            )
+            parts.append(_overview_clause())
 
-        if extra_ref_count > 0:
-            first_idx = 3 if has_overview_ref else 2
-            if extra_ref_count == 1:
-                parts.append(
-                    f"Incorporate visual details from <image{first_idx}> naturally inside the "
-                    "edited region."
-                )
-            else:
-                last_idx = first_idx + extra_ref_count - 1
-                parts.append(
-                    f"Incorporate visual details from <image{first_idx}> through "
-                    f"<image{last_idx}> naturally inside the edited region."
-                )
+        ref_clause = _format_extra_ref_instructions(
+            first_ref_idx,
+            extra_ref_count,
+            extra_ref_roles,
+            base,
+            target_phrase="the edited region",
+        )
+        if ref_clause:
+            parts.append(ref_clause)
     else:
         if mode == "global_edit":
             if base:
                 if native_prompt_boost:
+                    sep = "" if base[-1] in ".!?" else "."
                     parts.append(
-                        f"Edit <image1>: {base}. Preserve coherent geometry, natural lighting, "
+                        f"Edit <image1>: {base}{sep} Preserve coherent geometry, natural lighting, "
                         "realistic textures, and keep unrequested elements unchanged."
                     )
                 else:
                     parts.append(base)
+            if has_overview_ref:
+                parts.append(_overview_clause())
+            ref_clause = _format_extra_ref_instructions(
+                first_ref_idx,
+                extra_ref_count,
+                extra_ref_roles,
+                base,
+                target_phrase="the image",
+            )
+            if ref_clause:
+                parts.append(ref_clause)
         elif mode == "text_to_image":
             if base:
                 if native_prompt_boost:
+                    sep = "" if base[-1] in ".!?" else "."
                     parts.append(
-                        f"{base}. Coherent composition, natural lighting, crisp fine textures, "
+                        f"{base}{sep} Coherent composition, natural lighting, crisp fine textures, "
                         "and balanced color grading."
                     )
                 else:
                     parts.append(base)
+            ref_clause = _format_extra_ref_instructions(
+                first_ref_idx,
+                extra_ref_count,
+                extra_ref_roles,
+                base,
+                target_phrase="the generated image",
+            )
+            if ref_clause:
+                parts.append(ref_clause)
         else:
             if mode == "generative_fill" and spatial_hint:
                 parts.append(
@@ -1971,6 +2169,17 @@ def wrap_prompt_with_context(
                 parts.append(f"Target region: {spatial_hint}.")
             if base:
                 parts.append(base)
+            if has_overview_ref:
+                parts.append(_overview_clause())
+            ref_clause = _format_extra_ref_instructions(
+                first_ref_idx,
+                extra_ref_count,
+                extra_ref_roles,
+                base,
+                target_phrase="the edited region",
+            )
+            if ref_clause:
+                parts.append(ref_clause)
 
     wrapped = " ".join(p for p in parts if p).strip()
 

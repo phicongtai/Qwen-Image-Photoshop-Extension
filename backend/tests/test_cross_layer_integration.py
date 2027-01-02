@@ -545,7 +545,11 @@ def test_create_asset_mask_free_text_and_image_rgba_end_to_end(tmp_path: Path) -
         c2 = runner.calls[-1]
         assert c2["init_image"] is None
         assert c2["mask_image"] is None
-        assert c2["ref_images"] == [str(ref_path)]
+        assert len(c2["ref_images"]) == 1
+        staged_ref = Path(c2["ref_images"][0])
+        assert staged_ref.is_file()
+        assert staged_ref.parent == Path(d2.json()["session_path"]).parent / "refs"
+        assert staged_ref.name == "ref_1.png"
         assert "Using <image1> as reference" in c2["prompt"]
 
         f2 = client.post(
@@ -554,4 +558,4 @@ def test_create_asset_mask_free_text_and_image_rgba_end_to_end(tmp_path: Path) -
         )
         assert f2.status_code == 200
         assert f2.json()["composite_applied"] is False
-        assert runner.calls[-1]["ref_images"] == [str(ref_path)]
+        assert runner.calls[-1]["ref_images"] == [str(staged_ref)]
