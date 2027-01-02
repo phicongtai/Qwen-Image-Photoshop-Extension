@@ -60,12 +60,89 @@ Replace the beige knit sweater in <image1> with a tailored deep emerald-green ve
 
 ---
 
-## 5. Multi-Reference Transfer (`<image1>` + `<image2>`)
+## 5. Multi-Reference Transfer (3-Tier Layout: `<image1>` + `<image2>` Overview + `@ref1` / `<image3>..`)
 
-### Rewritten Production Prompt
+In **masked edits with `mask < 70%`**, Qwen Studio keeps `global_overview.png` as **`<image2>`** (global lighting, palette, and environment context ONLY — **not** a user reference input). Always map user references using **`@ref1`, `@ref2`, ...** (or **`[ref1]`, `[ref2]`, ...**) so the backend auto-resolves the exact slot:
+
+| Active Mode | `<image1>` | `<image2>` | User References (`@ref1`, `@ref2`, ...) |
+| :--- | :--- | :--- | :--- |
+| **Masked Edit (`mask < 70%`)** | Target masked crop + ~35% local context | Global scene overview *(harmony only)* | **`<image3>`, `<image4>`, ...** |
+| **Large Mask (`mask >= 70%`) / `global_edit`** | Target image *(no overview)* | **`@ref1`** *(user ref 1)* | **`<image2>`, `<image3>`, ...** |
+| **`Create Asset` (`create_asset`)** | **`@ref1`** *(user ref 1)* | **`@ref2`** *(user ref 2)* | **`<image1>`, `<image2>`, ...** |
+
+> **Qwen Studio UI Role Selection**: Assign each uploaded reference card an explicit role — **`Auto`**, **`Object`**, **`Outfit`**, **`Face`**, **`Hair`**, **`Style`**, **`Texture`**, or **`BG`** — so the prompt boost and model attention lock strictly onto the intended attribute from that slot.
+
+---
+
+### 5A. Outfit / Clothing Transfer (`Role: Outfit`)
+
+#### Bad Draft (Miscounts `<image2>` & Uses Vague Reference)
+> Put the coat from the second image onto the woman in the first image. Keep her face the same, no weird creases, don't change the background.
+
+**Why it fails**:
+- `"the second image"` points to `<image2>` (`global_overview.png`) instead of the user's outfit reference in `<image3>`.
+- `"no weird creases"` and `"don't change"` are negative phrases at `cfg=1.0`.
+
+#### Rewritten Production Prompt (Qwen Studio `@ref1` Shorthand)
 ```text
-Place the ornate silver lantern from <image2> into the character's right hand in <image1>, casting a soft warm golden glow onto the fingers and sleeve fabric. Preserve the exact lantern silhouette and engravings from <image2> while keeping the character's face, pose, costume, and nighttime courtyard background from <image1> completely identical.
+Dress the subject inside the masked region of <image1> in the exact tailored burgundy wool trench coat, black turtleneck, and brass belt buckle shown in @ref1, draping the lapels, shoulders, and creases naturally around the subject's torso and arms. Match the ambient lighting direction, shadow softness, color temperature, and natural fabric weave to the surrounding scene and global palette of <image2>, keeping the subject's face, expression, hair, pose, hands, and entire background of <image1> completely identical.
 ```
+- **Resolved Slot (with `<image2>` overview)**: `@ref1` → `<image3>`. *(Standalone without backend translation: replace `@ref1` with `<image3>`.)*
+- **Recommended Panel Settings**: `Ref 1 Role: Outfit`, `Mask Context: Auto (Smart)`, `Smooth Edge: ON`, `Grain Match: ON`, `Preserve RGBA: Auto (OFF)`.
+
+---
+
+### 5B. Object / Accessory Insertion (`Role: Object`)
+
+#### Bad Draft (Confuses Overview Slot & Misses Photometric Grounding)
+> Add the lantern from `<image2>` into her hand in `<image1>`, 4K, photorealistic, without changing the courtyard.
+
+**Why it fails**:
+- When the masked area is `< 70%`, `<image2>` is the full original photo overview — referencing `<image2>` ignores the uploaded lantern in `<image3>` and can hallucinate duplicate background elements.
+- Contains `"4K, photorealistic"` tag soup and `"without"` negative framing.
+
+#### Rewritten Production Prompt (Qwen Studio `@ref1` Shorthand)
+```text
+Place the ornate silver lantern from @ref1 into the character's right hand inside the masked area of <image1>, wrapping the fingers naturally around the handle and casting a soft warm amber glow onto the knuckles and sleeve folds. Preserve the exact lantern silhouette, glass panels, and engraved metalwork from @ref1. Harmonize the rim lighting, shadows, depth of field, and nighttime color grading with the global scene context of <image2>, keeping the character's face, pose, costume, and courtyard background of <image1> completely identical.
+```
+- **Resolved Slot (with `<image2>` overview)**: `@ref1` → `<image3>`. *(No overview / `mask >= 70%`: `@ref1` → `<image2>`.)*
+- **Recommended Panel Settings**: `Ref 1 Role: Object`, `Mask Context: Auto (Smart)`, `Smooth Edge: ON`, `Grain Match: ON`, `Preserve RGBA: Auto (OFF)`.
+
+---
+
+### 5C. Face / Hair Identity Transfer (`Role: Face` or `Hair`)
+
+#### Bad Draft (Over-Constrains Negatives & Missing Lighting Integration)
+> Face swap from uploaded photo onto `<image1>`. No blurry face, no plastic skin, don't copy the background from the reference photo.
+
+**Why it fails**:
+- `"No blurry face / no plastic skin / don't copy"` pulls blur, plastic, and background leakage into attention at `cfg=1.0`.
+- Omits explicit angle, skin shading, and `<image2>` lighting match.
+
+#### Rewritten Production Prompt (Qwen Studio `@ref1` Shorthand)
+```text
+Transfer the facial identity, bone structure, eye shape, nose, lips, and natural skin tone from @ref1 onto the subject's head inside the masked area of <image1>, keeping the exact head angle, gaze direction, and subtle smile of <image1>. Also adapt the layered shoulder-length chestnut hair texture and soft side-parted bangs from @ref1 cleanly along the jawline and collar. Match the key light direction, subsurface skin shading, focus sharpness, and overall color grading to the global scene context of <image2>, preserving the outfit, posture, and background of <image1> completely identical.
+```
+- **Resolved Slot (with `<image2>` overview)**: `@ref1` → `<image3>`.
+- **Recommended Panel Settings**: `Ref 1 Role: Face` *(or `Hair` when transferring hairstyle only)*, `Mask Context: Auto (Smart)`, `Smooth Edge: ON`, `Grain Match: ON`, `Preserve RGBA: Auto (OFF)`.
+
+---
+
+### 5D. Multi-Reference Combo (`@ref1` Outfit + `@ref2` Style/Lighting, Separated from `<image2>` Overview)
+
+#### Bad Draft (Blends All References Together & Collides With `<image2>`)
+> Use the blazer from `<image2>` and the color style from `<image3>` on `<image1>`, cinematic look, ultra-detailed, keep background unchanged, no color bleed.
+
+**Why it fails**:
+- Off-by-one slot numbering collides with `<image2>` (`global_overview.png`), shifting every user reference back by one slot.
+- Omits explicit role separation between outfit geometry (`@ref1`) and lighting/color palette (`@ref2`), and includes `"no color bleed"` + `"ultra-detailed"`.
+
+#### Rewritten Production Prompt (Qwen Studio `@ref1` + `@ref2` Shorthand)
+```text
+Replace the subject's casual jacket inside the masked area of <image1> with the structured slate-blue linen blazer and crisp ivory shirt from @ref1, fitting the collar and shoulder seams naturally to the existing posture. Apply the warm golden-hour rim light, soft editorial film contrast, and muted amber-teal color grade inspired by @ref2 strictly to the rendered subject surfaces while preserving the authentic scene layout, architectural perspective, and environmental continuity anchored by <image2>. Keep the subject's face, hair, hands, pose, and all unmasked background regions of <image1> completely identical.
+```
+- **Resolved Slots (with `<image2>` overview)**: `<image2>` = global scene overview *(lighting/environment harmony only)*, `@ref1` → `<image3>` *(Outfit)*, `@ref2` → `<image4>` *(Style)*.
+- **Recommended Panel Settings**: `Ref 1 Role: Outfit`, `Ref 2 Role: Style`, `Mask Context: Auto (Smart)`, `Smooth Edge: ON`, `Grain Match: ON`, `Preserve RGBA: Auto (OFF)`.
 
 ---
 

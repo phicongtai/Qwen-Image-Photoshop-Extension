@@ -1264,3 +1264,335 @@ def test_expand_intent_disables_auto_preserve_rgba_on_transparent_border(
         draft = r_draft.json()
         assert draft["preserve_rgba"] is False
         assert draft["mask_context_mode"] == "gray_hole"
+
+
+def test_final_multi_step_oom_fallback_reaches_05k(tmp_path: Path) -> None:
+    """When Pass 1 repeatedly hits VRAM OOM, Final steps down 2K -> 1.5K -> 1K -> 0.5K."""
+    settings = _make_settings(tmp_path)
+    attempts: list[tuple[int, int]] = []
+
+    class MultiOOMRunner(MockSDRunner):
+        def run_generation(
+            self,
+            job_id: str,
+            req: GenerationRequest,
+            preset: ModelPreset,
+            profile: Any,
+            on_progress: Any = None,
+        ) -> Path:
+            if not req.is_draft:
+                attempts.append((req.width, req.height))
+                if max(req.width, req.height) > 640:
+                    raise RuntimeError("ggml_backend_cuda_buffer_type_alloc_buffer: not enough memory")
+            return super().run_generation(job_id, req, preset, profile, on_progress=on_progress)
+
+    runner = MultiOOMRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+
+    w, h = 2680, 3418
+    crop_arr = np.full((h, w, 4), [70, 80, 95, 255], dtype=np.uint8)
+    mask_arr = np.zeros((h, w), dtype=np.uint8)
+    mask_arr[200:3200, 200:2480] = 255
+    crop_path = tmp_path / "moom_crop.png"
+    mask_path = tmp_path / "moom_mask.png"
+    Image.fromarray(crop_arr, mode="RGBA").save(crop_path)
+    Image.fromarray(mask_arr, mode="L").save(mask_path)
+
+    with TestClient(app) as client:
+        r_draft = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_fill",
+                "prompt": "clean textured stone",
+                "doc_w": w,
+                "doc_h": h,
+                "bbox": [0, 0, w, h],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "num_candidates": 1,
+                "base_padding_ratio": 0.0,
+            },
+        )
+        assert r_draft.status_code == 200
+        draft = r_draft.json()
+        assert draft["plan"]["tier"] == "2K"
+
+        r_final = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "tiled_refine": False,
+                "edge_blend": False,
+                "mask_expand_px": 0,
+            },
+        )
+        assert r_final.status_code == 200
+        final = r_final.json()
+        assert final["status"] == "completed"
+        assert final["plan"]["tier"] == "0.5K"
+        assert len(attempts) == 4
+        assert max(attempts[-1]) <= 640
+
+
+def test_draft_1k_oom_steps_down_to_05k(tmp_path: Path) -> None:
+    """When draft_tier='1K' hits VRAM OOM, run_draft steps down draft resolution to 0.5K."""
+    settings = _make_settings(tmp_path)
+    attempts: list[tuple[int, int]] = []
+
+    class DraftOOMOnceRunner(MockSDRunner):
+        def run_generation(
+            self,
+            job_id: str,
+            req: GenerationRequest,
+            preset: ModelPreset,
+            profile: Any,
+            on_progress: Any = None,
+        ) -> Path:
+            attempts.append((req.width, req.height))
+            if max(req.width, req.height) > 640:
+                raise RuntimeError("vk::OutOfDeviceMemoryError: device lost")
+            return super().run_generation(job_id, req, preset, profile, on_progress=on_progress)
+
+    runner = DraftOOMOnceRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+    crop_path, mask_path, overview_path = _create_crop_and_mask(tmp_path, 1200, 1200)
+
+    with TestClient(app) as client:
+        r_draft = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_fill",
+                "prompt": "wooden desk lamp",
+                "doc_w": 2000,
+                "doc_h": 2000,
+                "bbox": [100, 100, 1300, 1300],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "global_overview_path": str(overview_path),
+                "num_candidates": 1,
+                "draft_tier": "1K",
+            },
+        )
+        assert r_draft.status_code == 200
+        draft = r_draft.json()
+        assert len(attempts) == 2
+        assert max(attempts[0]) >= 1024
+        assert max(attempts[1]) <= 640
+        assert max(draft["candidates"][0]["width"], draft["candidates"][0]["height"]) <= 640
+
+
+def test_ipc_watcher_cancel_is_non_blocking_during_active_draft(tmp_path: Path) -> None:
+    """FileIPCWatcher handles control `cancel` immediately while `draft` runs on executor."""
+    import threading
+    import time
+
+    from backend.app.ipc_watcher import FileIPCWatcher, write_json_atomic
+
+    started_evt = threading.Event()
+    cancelled_evt = threading.Event()
+    dispatch_order: list[str] = []
+    order_lock = threading.Lock()
+
+    def _dispatcher(action: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if action == "draft":
+            with order_lock:
+                dispatch_order.append("draft_start")
+            started_evt.set()
+            cancelled_evt.wait(timeout=3.0)
+            with order_lock:
+                dispatch_order.append("draft_end")
+            return 409, {"error": "job_cancelled", "detail": "cancelled"}
+        if action == "cancel":
+            with order_lock:
+                dispatch_order.append("cancel")
+            cancelled_evt.set()
+            return 200, {"job_id": payload.get("job_id"), "cancelled": True, "status": "cancelled"}
+        return 200, {"ok": True}
+
+    ipc_dir = tmp_path / "ipc_nonblock"
+    watcher = FileIPCWatcher(ipc_dir=ipc_dir, dispatcher=_dispatcher, poll_interval_sec=0.02)
+    watcher.ensure_dirs()
+
+    # Also drop a stale response file (>1h old) to confirm startup pruning.
+    stale_resp = watcher.responses_dir / "old-resp.json"
+    stale_resp.write_text("{}", encoding="utf-8")
+    old_ts = time.time() - 7200.0
+    import os
+
+    os.utime(stale_resp, (old_ts, old_ts))
+
+    watcher.start()
+    try:
+        assert not stale_resp.exists()
+        write_json_atomic(
+            watcher.requests_dir / "01_draft.json",
+            {"id": "01_draft", "action": "draft", "payload": {"job_id": "j-live"}},
+        )
+        assert started_evt.wait(timeout=2.0)
+
+        write_json_atomic(
+            watcher.requests_dir / "02_cancel.json",
+            {"id": "02_cancel", "action": "cancel", "payload": {"job_id": "j-live"}},
+        )
+
+        cancel_resp_path = watcher.responses_dir / "02_cancel.json"
+        deadline = time.monotonic() + 2.0
+        while not cancel_resp_path.is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert cancel_resp_path.is_file()
+        cancel_data = json.loads(cancel_resp_path.read_text(encoding="utf-8"))
+        assert cancel_data["ok"] is True
+
+        draft_resp_path = watcher.responses_dir / "01_draft.json"
+        deadline = time.monotonic() + 2.0
+        while not draft_resp_path.is_file() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert draft_resp_path.is_file()
+        assert dispatch_order[0] == "draft_start"
+        assert "cancel" in dispatch_order
+    finally:
+        watcher.stop()
+
+
+def test_draft_downgrades_false_generative_expand_on_opaque_selection(tmp_path: Path) -> None:
+    """Opaque selection with non-expand prompt must downgrade generative_expand -> generative_fill + preserve_scene."""
+    settings = _make_settings(tmp_path)
+    runner = MockSDRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+
+    crop_arr = np.full((600, 600, 4), [140, 150, 165, 255], dtype=np.uint8)
+    mask_arr = np.zeros((600, 600), dtype=np.uint8)
+    mask_arr[120:480, 120:480] = 255
+    crop_path = tmp_path / "opaque_expand_crop.png"
+    mask_path = tmp_path / "opaque_expand_mask.png"
+    Image.fromarray(crop_arr, mode="RGBA").save(crop_path)
+    Image.fromarray(mask_arr, mode="L").save(mask_path)
+
+    with TestClient(app) as client:
+        resp = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_expand",
+                "prompt": (
+                    "Transform the painted guide lines and sketch strokes into realistic "
+                    "flowing hair strands that strictly follow the drawn lines."
+                ),
+                "doc_w": 1200,
+                "doc_h": 1200,
+                "bbox": [300, 200, 900, 800],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "num_candidates": 1,
+                "base_padding_ratio": 0.0,
+            },
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["mode"] == "generative_fill"
+        assert data["mask_context_mode"] == "preserve_scene"
+
+        session_data = json.loads(Path(data["session_path"]).read_text(encoding="utf-8"))
+        assert session_data["mode"] == "generative_fill"
+        assert session_data["mask_context_mode"] == "preserve_scene"
+        assert session_data["has_scene_preserve_mask"] is True
+        assert session_data["has_masked_hole_ref"] is False
+
+
+def test_draft_and_final_multi_ref_specs_aliases_and_overview_separation(
+    tmp_path: Path,
+) -> None:
+    """End-to-end ref_specs resizing, session persistence, @refN resolution, and role prompts."""
+    settings = _make_settings(tmp_path)
+    runner = MockSDRunner()
+    app = create_app(settings=settings, runner=runner, start_ipc=False)
+
+    # Mask covers ~44% of crop (< 70%) inside a larger document so global_overview is kept at <image2>.
+    crop_path, mask_path, overview_path = _create_crop_and_mask(
+        tmp_path, w=600, h=600, transparent=False
+    )
+
+    ref_outfit = tmp_path / "ref_outfit.png"
+    ref_style = tmp_path / "ref_style.png"
+    Image.fromarray(np.full((1200, 1800, 3), [200, 60, 80], dtype=np.uint8), mode="RGB").save(
+        ref_outfit
+    )
+    # Give ref_style meaningful transparency to confirm alpha preservation.
+    style_arr = np.full((1400, 1000, 4), [40, 120, 210, 255], dtype=np.uint8)
+    style_arr[:100, :, 3] = 0
+    Image.fromarray(style_arr, mode="RGBA").save(ref_style)
+
+    with TestClient(app) as client:
+        r_draft = client.post(
+            "/jobs/draft",
+            json={
+                "mode": "generative_fill",
+                "prompt": "dress the subject in @ref1 with @ref2 color mood",
+                "doc_w": 2400,
+                "doc_h": 2400,
+                "bbox": [400, 400, 1000, 1000],
+                "local_crop_path": str(crop_path),
+                "local_mask_path": str(mask_path),
+                "global_overview_path": str(overview_path),
+                "ref_specs": [
+                    {"path": str(ref_outfit), "role": "outfit", "note": "red jacket"},
+                    {"path": str(ref_style), "role": "style", "note": "cool cinema tone"},
+                ],
+                "num_candidates": 1,
+                "base_padding_ratio": 0.0,
+            },
+        )
+        assert r_draft.status_code == 200
+        draft = r_draft.json()
+        session_path = Path(draft["session_path"])
+        session_dir = session_path.parent
+        session_data = json.loads(session_path.read_text(encoding="utf-8"))
+
+        # Prepared reference PNGs saved under session_dir/refs/ and resized for ultra_low (max_side=768).
+        refs_dir = session_dir / "refs"
+        assert refs_dir.is_dir()
+        assert len(session_data["extra_ref_specs"]) == 2
+        assert [s["role"] for s in session_data["extra_ref_specs"]] == ["outfit", "style"]
+        assert session_data["extra_ref_specs"][0]["note"] == "red jacket"
+        assert session_data["has_overview_ref"] is True
+
+        p1 = Path(session_data["extra_ref_specs"][0]["path"])
+        p2 = Path(session_data["extra_ref_specs"][1]["path"])
+        assert p1.parent == refs_dir and p1.is_file()
+        assert p2.parent == refs_dir and p2.is_file()
+        with Image.open(p1) as im1, Image.open(p2) as im2:
+            assert max(im1.size) == 768
+            assert im1.mode == "RGB"
+            assert max(im2.size) == 768
+            assert im2.mode == "RGBA"
+
+        # Draft call carries [<crop/masked>, <overview>, <ref1>, <ref2>] and resolved prompt.
+        d_call = runner.generation_calls[0]
+        assert len(d_call.ref_images) == 4
+        assert Path(d_call.ref_images[1]).name == "global_overview.png"
+        assert Path(d_call.ref_images[2]) == p1
+        assert Path(d_call.ref_images[3]) == p2
+        assert "dress the subject in <image3> with <image4> color mood" in d_call.prompt
+        assert "<image2> is NOT a user reference input" in d_call.prompt
+        assert "Transfer the clothing design" in d_call.prompt
+        assert "Match the color palette, lighting mood, and rendering style of user reference <image4>." in d_call.prompt
+
+        # Final call with prompt_override re-wraps using persisted extra_ref_specs.
+        runner.generation_calls.clear()
+        r_final = client.post(
+            "/jobs/final",
+            json={
+                "session_id": draft["session_id"],
+                "seed": draft["candidates"][0]["seed"],
+                "prompt_override": "refine @ref1 tailoring with @ref2 lighting",
+                "edge_blend": False,
+                "mask_expand_px": 0,
+            },
+        )
+        assert r_final.status_code == 200
+        f_call = runner.generation_calls[0]
+        assert len(f_call.ref_images) == 4
+        assert "refine <image3> tailoring with <image4> lighting" in f_call.prompt
+        assert "<image2> is NOT a user reference input" in f_call.prompt
+        assert "Transfer the clothing design" in f_call.prompt
+        assert "Match the color palette, lighting mood, and rendering style of user reference <image4>." in f_call.prompt

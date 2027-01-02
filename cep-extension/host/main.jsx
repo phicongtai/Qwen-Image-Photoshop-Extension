@@ -98,6 +98,9 @@ if (typeof JSON !== "object") {
     var SELECTION_CHANNEL_NAME = "__qwen_ai_last_sel__";
     var OVERVIEW_MAX_DIM = 512;
     var SKIP_OVERVIEW_RATIO = 0.70;
+    var XMP_PROJECT_NS = "http://qwen-studio.local/ns/1.0/";
+    var XMP_PROJECT_PREFIX = "qwen";
+    var XMP_PROJECT_PROP = "ProjectId";
 
     function cTID(s) { return app.charIDToTypeID(s); }
     function sTID(s) { return app.stringIDToTypeID(s); }
@@ -248,32 +251,90 @@ if (typeof JSON !== "object") {
         return false;
     }
 
+    function collectVisibleLayerUnion(container, state) {
+        var i;
+        var layers = container.layers;
+        for (i = 0; i < layers.length; i++) {
+            var layer = layers[i];
+            if (!layer || !layer.visible) {
+                continue;
+            }
+            if (layer.typename === "LayerSet") {
+                collectVisibleLayerUnion(layer, state);
+                if (state.hasBackground) {
+                    return;
+                }
+                continue;
+            }
+            if (layer.isBackgroundLayer) {
+                state.hasBackground = true;
+                return;
+            }
+            try {
+                var lb = layer.bounds;
+                var lx1 = unitToPx(lb[0]);
+                var ly1 = unitToPx(lb[1]);
+                var lx2 = unitToPx(lb[2]);
+                var ly2 = unitToPx(lb[3]);
+                if (lx2 > lx1 && ly2 > ly1) {
+                    if (!state.hasBounds) {
+                        state.ux1 = lx1;
+                        state.uy1 = ly1;
+                        state.ux2 = lx2;
+                        state.uy2 = ly2;
+                        state.hasBounds = true;
+                    } else {
+                        if (lx1 < state.ux1) { state.ux1 = lx1; }
+                        if (ly1 < state.uy1) { state.uy1 = ly1; }
+                        if (lx2 > state.ux2) { state.ux2 = lx2; }
+                        if (ly2 > state.uy2) { state.uy2 = ly2; }
+                    }
+                }
+            } catch (boundsErr) {
+                /* Skip layers whose bounds cannot be queried. */
+            }
+        }
+    }
+
     function detectLayerMaskOrSelectionEmpty(doc, bbox) {
-        /* Check if active document lacks visible pixels inside selection (Expand / outpaint cue). */
+        /* Check if merged visible document lacks pixels inside selection (genuine outpaint cue). */
         try {
             var docW = Math.round(unitToPx(doc.width));
             var docH = Math.round(unitToPx(doc.height));
             if (bbox && bbox[0] <= 0 && bbox[1] <= 0 && bbox[2] >= docW && bbox[3] >= docH) {
                 return false;
             }
-            var active = doc.activeLayer;
-            if (active && !active.isBackgroundLayer) {
-                var lb = active.bounds;
-                var lx1 = unitToPx(lb[0]);
-                var ly1 = unitToPx(lb[1]);
-                var lx2 = unitToPx(lb[2]);
-                var ly2 = unitToPx(lb[3]);
-                if (bbox) {
-                    var insideLayer = (bbox[0] >= lx1 && bbox[1] >= ly1 && bbox[2] <= lx2 && bbox[3] <= ly2);
-                    if (!insideLayer) {
-                        return true;
-                    }
-                }
+            if (!bbox) {
+                return false;
             }
+            var state = {
+                hasBackground: false,
+                hasBounds: false,
+                ux1: 0,
+                uy1: 0,
+                ux2: 0,
+                uy2: 0
+            };
+            collectVisibleLayerUnion(doc, state);
+            if (state.hasBackground) {
+                return false;
+            }
+            if (state.hasBounds) {
+                var insideVisibleDoc = (
+                    bbox[0] >= state.ux1 &&
+                    bbox[1] >= state.uy1 &&
+                    bbox[2] <= state.ux2 &&
+                    bbox[3] <= state.uy2
+                );
+                if (insideVisibleDoc) {
+                    return false;
+                }
+                return true;
+            }
+            return true;
         } catch (err) {
             return false;
         }
-        return false;
     }
 
     function savePngRgba(doc, outFile) {
@@ -633,6 +694,189 @@ if (typeof JSON !== "object") {
         }
     }
 
+    function loadXmpLib() {
+        try {
+            if (typeof XMPMeta === "function") {
+                return true;
+            }
+            if (typeof ExternalObject !== "undefined") {
+                ExternalObject.AdobeXMPScript = new ExternalObject("lib:AdobeXMPScript");
+                return (typeof XMPMeta === "function");
+            }
+        } catch (err) {
+            return false;
+        }
+        return false;
+    }
+
+    function readXmpProjectIdFromDoc(doc) {
+        var raw = "";
+        try {
+            if (doc && doc.xmpMetadata && doc.xmpMetadata.rawData) {
+                raw = String(doc.xmpMetadata.rawData);
+            }
+        } catch (rawErr) {
+            raw = "";
+        }
+        if (!raw) {
+            return "";
+        }
+        try {
+            if (loadXmpLib()) {
+                var xmp = new XMPMeta(raw);
+                var prop = xmp.getProperty(XMP_PROJECT_NS, XMP_PROJECT_PROP);
+                if (prop && prop.value) {
+                    return String(prop.value);
+                }
+            }
+        } catch (xmpErr) {
+            /* Fall back to regex parse on raw XMP XML below. */
+        }
+        try {
+            var mTag = raw.match(/<qwen:ProjectId[^>]*>([^<]+)<\/qwen:ProjectId>/i);
+            if (mTag && mTag[1]) {
+                return String(mTag[1]).replace(/^\s+|\s+$/g, "");
+            }
+            var mAttr = raw.match(/qwen:ProjectId=["']([^"']+)["']/i);
+            if (mAttr && mAttr[1]) {
+                return String(mAttr[1]).replace(/^\s+|\s+$/g, "");
+            }
+        } catch (rxErr) {
+            return "";
+        }
+        return "";
+    }
+
+    function getDocPathInfo(doc) {
+        var info = { isSaved: false, docPath: "" };
+        try {
+            var f = doc.fullName;
+            if (f && f.fsName) {
+                info.isSaved = true;
+                info.docPath = String(f.fsName);
+            }
+        } catch (err) {
+            info.isSaved = false;
+            info.docPath = "";
+        }
+        return info;
+    }
+
+    function getDocIdSafe(doc) {
+        try {
+            return Number(doc.id);
+        } catch (err) {
+            return 0;
+        }
+    }
+
+    function getDocDimPx(unitVal) {
+        try {
+            return Math.round(unitToPx(unitVal));
+        } catch (err) {
+            return 0;
+        }
+    }
+
+    function getActiveDocumentIdentity() {
+        try {
+            if (!app.documents.length) {
+                return toJson({
+                    ok: true,
+                    hasDocument: false,
+                    docId: 0,
+                    docName: "",
+                    docPath: "",
+                    isSaved: false,
+                    xmpProjectId: "",
+                    docWidth: 0,
+                    docHeight: 0
+                });
+            }
+            var doc = app.activeDocument;
+            var pInfo = getDocPathInfo(doc);
+            var xmpId = readXmpProjectIdFromDoc(doc);
+            return toJson({
+                ok: true,
+                hasDocument: true,
+                docId: getDocIdSafe(doc),
+                docName: String(doc.name),
+                docPath: pInfo.docPath,
+                isSaved: pInfo.isSaved,
+                xmpProjectId: xmpId,
+                docWidth: getDocDimPx(doc.width),
+                docHeight: getDocDimPx(doc.height)
+            });
+        } catch (err) {
+            return errorJson("getActiveDocumentIdentity failed: " + err);
+        }
+    }
+
+    function stampProjectId(projectId) {
+        try {
+            if (!app.documents.length) {
+                return errorJson("No active document");
+            }
+            var pid = String(projectId || "");
+            if (!pid) {
+                return errorJson("Missing projectId");
+            }
+            var doc = app.activeDocument;
+            if (!loadXmpLib()) {
+                return errorJson("AdobeXMPScript unavailable");
+            }
+            var raw = "";
+            try {
+                raw = String(doc.xmpMetadata.rawData || "");
+            } catch (rawErr) {
+                raw = "";
+            }
+            XMPMeta.registerNamespace(XMP_PROJECT_NS, XMP_PROJECT_PREFIX);
+            var xmp = raw ? new XMPMeta(raw) : new XMPMeta();
+            xmp.setProperty(XMP_PROJECT_NS, XMP_PROJECT_PROP, pid);
+            doc.xmpMetadata.rawData = xmp.serialize();
+            return toJson({
+                ok: true,
+                projectId: pid,
+                method: "AdobeXMPScript"
+            });
+        } catch (err) {
+            return errorJson("stampProjectId failed: " + err);
+        }
+    }
+
+    function restoreSelectionRect(bboxJson) {
+        try {
+            if (!app.documents.length) {
+                return errorJson("No active document");
+            }
+            var bbox = (typeof bboxJson === "string") ? JSON.parse(bboxJson) : bboxJson;
+            if (!bbox || bbox.length !== 4) {
+                return errorJson("Invalid selection bbox");
+            }
+            return withPixelRulers(function () {
+                var doc = app.activeDocument;
+                var docW = Math.round(unitToPx(doc.width));
+                var docH = Math.round(unitToPx(doc.height));
+                var x1 = clampInt(Math.floor(Number(bbox[0])), 0, docW);
+                var y1 = clampInt(Math.floor(Number(bbox[1])), 0, docH);
+                var x2 = clampInt(Math.ceil(Number(bbox[2])), 0, docW);
+                var y2 = clampInt(Math.ceil(Number(bbox[3])), 0, docH);
+                if (x2 <= x1 || y2 <= y1) {
+                    return errorJson("Selection bbox is outside current document bounds");
+                }
+                var region = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]];
+                doc.selection.select(region, SelectionType.REPLACE, 0, false);
+                return toJson({
+                    ok: true,
+                    bbox: [x1, y1, x2, y2]
+                });
+            });
+        } catch (err) {
+            return errorJson("restoreSelectionRect failed: " + err);
+        }
+    }
+
     function getDocumentContext() {
         try {
             if (!app.documents.length) {
@@ -682,10 +926,17 @@ if (typeof JSON !== "object") {
                     activeName = "";
                 }
 
+                var pInfo = getDocPathInfo(doc);
+                var xmpId = readXmpProjectIdFromDoc(doc);
+
                 return toJson({
                     ok: true,
                     hasDocument: true,
+                    docId: getDocIdSafe(doc),
                     docName: String(doc.name),
+                    docPath: pInfo.docPath,
+                    isSaved: pInfo.isSaved,
+                    xmpProjectId: xmpId,
                     docWidth: docW,
                     docHeight: docH,
                     resolution: Number(doc.resolution),
@@ -1356,20 +1607,175 @@ if (typeof JSON !== "object") {
 
     function browseImageFile() {
         try {
-            var file = File.openDialog("Select Reference Image", "Images:*.png;*.jpg;*.jpeg;*.webp;*.tif;*.tiff;*.bmp");
-            if (!file) {
-                return toJson({ ok: true, cancelled: true, path: "" });
+            var res = File.openDialog("Select reference image(s)", "Images:*.png;*.jpg;*.jpeg;*.webp;*.tif;*.tiff;*.bmp", true);
+            if (!res) {
+                return toJson({ ok: true, cancelled: true, files: [], path: "", name: "" });
             }
-            return toJson({ ok: true, cancelled: false, path: file.fsName, name: file.name });
+            var list = [];
+            var isArr = (Object.prototype.toString.call(res) === "[object Array]") ||
+                (typeof res.length === "number" && typeof res.fsName !== "string");
+            if (isArr) {
+                var i;
+                for (i = 0; i < res.length; i++) {
+                    if (res[i] && res[i].fsName) {
+                        list.push({
+                            name: String(res[i].name || ""),
+                            path: String(res[i].fsName)
+                        });
+                    }
+                }
+            } else if (res.fsName) {
+                list.push({
+                    name: String(res.name || ""),
+                    path: String(res.fsName)
+                });
+            }
+            if (list.length === 0) {
+                return toJson({ ok: true, cancelled: true, files: [], path: "", name: "" });
+            }
+            return toJson({
+                ok: true,
+                cancelled: false,
+                files: list,
+                name: list[0].name,
+                path: list[0].path
+            });
         } catch (err) {
             return errorJson("browseImageFile failed: " + err);
         }
     }
 
+    function exportSelectionAsRef(outPath) {
+        try {
+            if (!app.documents.length) {
+                return errorJson("No active document");
+            }
+            return withPixelRulers(function () {
+                var doc = app.activeDocument;
+                var prevLayer = null;
+                try {
+                    prevLayer = doc.activeLayer;
+                } catch (prevErr) {
+                    prevLayer = null;
+                }
+                var maskSource = "none";
+                var selBounds = null;
+                var dupDoc = null;
+
+                try {
+                    if (hasActiveSelection(doc)) {
+                        selBounds = getSelectionBoundsInt(doc);
+                        if (selBounds) {
+                            maskSource = "selection";
+                        }
+                    }
+                    if (!selBounds && doc.activeLayer && loadActiveLayerMaskAsSelection(doc)) {
+                        selBounds = getSelectionBoundsInt(doc);
+                        if (selBounds) {
+                            maskSource = "layer_mask";
+                        }
+                    }
+                    if (!selBounds) {
+                        return errorJson("No active selection to capture");
+                    }
+
+                    var selW = Math.max(1, selBounds[2] - selBounds[0]);
+                    var selH = Math.max(1, selBounds[3] - selBounds[1]);
+                    var outFile = new File(outPath);
+                    ensureFolder(outFile.parent.fsName);
+
+                    dupDoc = doc.duplicate("__qwen_sel_ref__", false);
+                    app.activeDocument = dupDoc;
+
+                    var i;
+                    for (i = dupDoc.layers.length - 1; i >= 0; i--) {
+                        try {
+                            if (!dupDoc.layers[i].visible) {
+                                dupDoc.layers[i].remove();
+                            } else if (dupDoc.layers[i].isBackgroundLayer) {
+                                dupDoc.layers[i].isBackgroundLayer = false;
+                            }
+                        } catch (cleanErr) {}
+                    }
+                    if (dupDoc.layers.length === 0) {
+                        return errorJson("No visible layers inside selection");
+                    }
+                    try {
+                        if (dupDoc.layers.length > 1) {
+                            dupDoc.mergeVisibleLayers();
+                        }
+                    } catch (mergeErr) {}
+                    if (dupDoc.layers.length > 0) {
+                        try {
+                            if (dupDoc.layers[0].isBackgroundLayer) {
+                                dupDoc.layers[0].isBackgroundLayer = false;
+                            }
+                            dupDoc.activeLayer = dupDoc.layers[0];
+                        } catch (unlockErr) {}
+                    }
+
+                    try {
+                        dupDoc.selection.invert();
+                        dupDoc.selection.clear();
+                    } catch (invErr) {
+                        /* Full-canvas selection leaves empty inverse selection. */
+                    }
+                    try {
+                        dupDoc.selection.deselect();
+                    } catch (deselDupErr) {}
+
+                    removeExistingChannel(dupDoc, SELECTION_CHANNEL_NAME);
+                    dupDoc.crop(makePxBounds(selBounds));
+                    if (dupDoc.bitsPerChannel !== BitsPerChannelType.EIGHT) {
+                        dupDoc.bitsPerChannel = BitsPerChannelType.EIGHT;
+                    }
+                    if (dupDoc.mode !== DocumentMode.RGB) {
+                        dupDoc.changeMode(ChangeMode.RGB);
+                    }
+                    savePngRgba(dupDoc, outFile);
+                    dupDoc.close(SaveOptions.DONOTSAVECHANGES);
+                    dupDoc = null;
+
+                    return toJson({
+                        ok: true,
+                        path: outFile.fsName,
+                        name: "Sel " + selW + "x" + selH,
+                        width: selW,
+                        height: selH
+                    });
+                } finally {
+                    if (dupDoc) {
+                        try { dupDoc.close(SaveOptions.DONOTSAVECHANGES); } catch (closeDupErr) {}
+                    }
+                    try {
+                        app.activeDocument = doc;
+                    } catch (docRestoreErr) {}
+                    if (maskSource === "layer_mask") {
+                        try {
+                            doc.selection.deselect();
+                        } catch (deselRestoreErr) {}
+                    }
+                    restoreRgbChannels(doc);
+                    if (prevLayer) {
+                        try {
+                            doc.activeLayer = prevLayer;
+                        } catch (layerRestoreErr) {}
+                    }
+                }
+            });
+        } catch (err) {
+            return errorJson("exportSelectionAsRef failed: " + err);
+        }
+    }
+
     global.QwenHost = {
+        getActiveDocumentIdentity: getActiveDocumentIdentity,
+        stampProjectId: stampProjectId,
+        restoreSelectionRect: restoreSelectionRect,
         getDocumentContext: getDocumentContext,
         exportDualViewAssets: exportDualViewAssets,
         exportActiveLayerAsRef: exportActiveLayerAsRef,
+        exportSelectionAsRef: exportSelectionAsRef,
         importFinalResult: importFinalResultSafe,
         importTransparentAsset: importTransparentAssetSafe,
         switchVariation: switchVariation,

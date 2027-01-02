@@ -36,9 +36,11 @@ from backend.app.image_pipeline import (
     normalize_bbox,
     prepare_global_overview,
     prepare_inpaint_mask_and_init,
+    prepare_reference_image,
     resolve_inference_expand_px,
     resolve_mask_context_mode,
     resolve_mask_expand_px,
+    resolve_ref_aliases,
     stitch_refined_tiles,
     strip_negative_prompt_block,
     wrap_prompt_with_context,
@@ -1018,6 +1020,21 @@ def test_intent_aware_mask_context_mode_and_direct_preserve_prompt() -> None:
     assert resolve_mask_context_mode("auto", 0.574, smooth_clothes_prompt) == "preserve_scene"
     # Preserves DEC-029/DEC-031 inverted large-background behavior (>= 70%).
     assert resolve_mask_context_mode("auto", 0.80, clean_bg_prompt) == "preserve_scene"
+    # Fixes session 9949de59674c: 64.76% inverted background mask (puffy dress fills 35%) must stay preserve_scene.
+    assert resolve_mask_context_mode("auto", 0.6476, clean_bg_prompt) == "preserve_scene"
+    assert (
+        resolve_mask_context_mode(
+            "auto", 0.6476, "Remove bystanders and tripods", is_inverted_bg=True
+        )
+        == "preserve_scene"
+    )
+    # Localized object removal still uses gray_hole.
+    assert (
+        resolve_mask_context_mode(
+            "auto", 0.485, remove_obj_prompt, is_inverted_bg=False
+        )
+        == "gray_hole"
+    )
 
     wrapped = wrap_prompt_with_context(
         prompt=smooth_clothes_prompt,
@@ -1049,6 +1066,15 @@ def test_expand_image_intent_routing_and_prompt_wrap() -> None:
     # Outpainting must always use gray_hole on auto even when borders cover >= 45%.
     assert resolve_mask_context_mode("auto", 0.65, expand_prompt) == "gray_hole"
     assert resolve_mask_context_mode("auto", 0.70, "blue sky", mode="generative_expand") == "gray_hole"
+    # In-place retouch intent (e.g. Hair Along Lines) must stay preserve_scene even if mode=generative_expand.
+    hair_lines_prompt = (
+        "Transform the painted guide lines and sketch strokes into realistic flowing hair strands "
+        "that strictly follow the exact curve, direction, thickness, and flow of the drawn lines."
+    )
+    assert (
+        resolve_mask_context_mode("auto", 0.35, hair_lines_prompt, mode="generative_expand")
+        == "preserve_scene"
+    )
     # Explicit override is still honored.
     assert resolve_mask_context_mode("preserve_scene", 0.65, expand_prompt) == "preserve_scene"
 
@@ -1162,3 +1188,162 @@ def test_onnx_upscale_tiled_cosine_stitching_and_fp16(tmp_path: Path) -> None:
     out_arr = np.array(Image.open(out_path).convert("RGB"))
     assert out_arr.shape == (1200, 1280, 3)
     assert np.all(np.abs(out_arr.astype(np.int16) - src_arr[0, 0].astype(np.int16)) <= 1)
+
+
+def test_resolve_ref_aliases_handles_slots_ranges_and_emails() -> None:
+    """Verify @refN and [refN] map to the right <imageK> slot and skip invalid tokens."""
+    assert (
+        resolve_ref_aliases("wear @ref1 with @REF2 mood", first_ref_index=3, ref_count=2)
+        == "wear <image3> with <image4> mood"
+    )
+    assert (
+        resolve_ref_aliases("apply [ref1] and [REF2]", first_ref_index=2, ref_count=2)
+        == "apply <image2> and <image3>"
+    )
+    assert (
+        resolve_ref_aliases("combine @ref1 with @ref2", first_ref_index=1, ref_count=2)
+        == "combine <image1> with <image2>"
+    )
+    # Out-of-range and email-like strings remain untouched.
+    assert (
+        resolve_ref_aliases("use @ref1, ignore @ref3 and user@ref1.com", first_ref_index=3, ref_count=2)
+        == "use <image3>, ignore @ref3 and user@ref1.com"
+    )
+    assert (
+        resolve_ref_aliases("[ref0] and [ref9] and @ref1a", first_ref_index=3, ref_count=2)
+        == "[ref0] and [ref9] and @ref1a"
+    )
+
+
+def test_prepare_reference_image_resizes_and_preserves_alpha(tmp_path: Path) -> None:
+    """Verify aspect-preserving downscale, RGBA preservation, RGB flattening, and no upscaling."""
+    # Large RGB image 2400x1600 -> 768x512 and 1024x683.
+    large_rgb = np.full((1600, 2400, 3), [120, 140, 160], dtype=np.uint8)
+    large_rgb_path = tmp_path / "large_rgb.png"
+    Image.fromarray(large_rgb, mode="RGB").save(large_rgb_path)
+
+    out_768 = prepare_reference_image(large_rgb_path, tmp_path / "out_768.png", max_side=768)
+    with Image.open(out_768) as im:
+        assert im.mode == "RGB"
+        assert im.size == (768, 512)
+
+    out_1024 = prepare_reference_image(large_rgb_path, tmp_path / "out_1024.png", max_side=1024)
+    with Image.open(out_1024) as im:
+        assert im.mode == "RGB"
+        assert im.size == (1024, 683)
+
+    # Transparent PNG keeps RGBA mode and alpha values.
+    large_rgba = np.zeros((1200, 2000, 4), dtype=np.uint8)
+    large_rgba[200:1000, 300:1700] = [200, 80, 60, 255]
+    large_rgba_path = tmp_path / "large_rgba.png"
+    Image.fromarray(large_rgba, mode="RGBA").save(large_rgba_path)
+
+    out_rgba = prepare_reference_image(large_rgba_path, tmp_path / "out_rgba.png", max_side=1024)
+    with Image.open(out_rgba) as im:
+        assert im.mode == "RGBA"
+        assert im.size == (1024, 614)
+        arr = np.array(im)
+        assert int(arr[0, 0, 3]) == 0
+        assert int(arr[307, 512, 3]) == 255
+
+    # Opaque RGBA converts cleanly to RGB.
+    opaque_rgba = np.full((300, 400, 4), [90, 100, 110, 255], dtype=np.uint8)
+    opaque_rgba_path = tmp_path / "opaque_rgba.png"
+    Image.fromarray(opaque_rgba, mode="RGBA").save(opaque_rgba_path)
+
+    out_small = prepare_reference_image(opaque_rgba_path, tmp_path / "out_small.png", max_side=1024)
+    with Image.open(out_small) as im:
+        assert im.mode == "RGB"
+        assert im.size == (400, 300)  # Never upscaled.
+
+
+def test_wrap_prompt_multi_ref_roles_and_overview_separation() -> None:
+    """Verify role-specific reference wording and explicit <image2> separation across modes."""
+    # generative_fill gray_hole with overview + outfit/style roles
+    hole = wrap_prompt_with_context(
+        prompt="wear @ref1 with @ref2 vibe",
+        spatial_hint="center",
+        mode="generative_fill",
+        has_masked_hole_ref=True,
+        has_overview_ref=True,
+        extra_ref_count=2,
+        extra_ref_roles=["outfit", "style"],
+    )
+    assert "wear <image3> with <image4> vibe" in hole
+    assert "<image2> is NOT a user reference input" in hole
+    assert "Transfer the clothing design" in hole and "<image3>" in hole
+    assert "Match the color palette, lighting mood, and rendering style of user reference <image4>." in hole
+
+    # generative_fill preserve_scene with overview + face/hair roles
+    preserve = wrap_prompt_with_context(
+        prompt="blend @ref1 and [ref2]",
+        mode="generative_fill",
+        has_scene_preserve_mask=True,
+        has_overview_ref=True,
+        extra_ref_count=2,
+        extra_ref_roles=["face", "hair"],
+    )
+    assert "blend <image3> and <image4>" in preserve
+    assert "<image2> is NOT a user reference input" in preserve
+    assert "Preserve the exact facial features" in preserve and "<image3>" in preserve
+    assert "Match the hairstyle, flow, length, and color" in preserve and "<image4>" in preserve
+
+    # global_edit with overview + texture/background roles
+    gedit = wrap_prompt_with_context(
+        prompt="apply @ref1 to wall and @ref2 outdoors",
+        mode="global_edit",
+        has_overview_ref=True,
+        extra_ref_count=2,
+        extra_ref_roles=["texture", "background"],
+    )
+    assert "apply <image3> to wall and <image4> outdoors" in gedit
+    assert "<image2> is NOT a user reference input" in gedit
+    assert "Apply the surface material, weave, and micro-texture" in gedit
+    assert "Draw the background environment, perspective, and mood" in gedit
+
+    # global_edit without overview -> first_ref_idx = 2
+    gedit_no_ov = wrap_prompt_with_context(
+        prompt="place @ref1 on desk",
+        mode="global_edit",
+        has_overview_ref=False,
+        extra_ref_count=1,
+        extra_ref_roles=["object"],
+    )
+    assert "place <image2> on desk" in gedit_no_ov
+    assert "Place or match the exact object" in gedit_no_ov and "<image2>" in gedit_no_ov
+
+    # text_to_image -> first_ref_idx = 1
+    t2i = wrap_prompt_with_context(
+        prompt="portrait wearing @ref1 in @ref2",
+        mode="text_to_image",
+        has_overview_ref=False,
+        extra_ref_count=2,
+        extra_ref_roles=["outfit", "background"],
+    )
+    assert "portrait wearing <image1> in <image2>" in t2i
+    assert "Transfer the clothing design" in t2i and "<image1>" in t2i
+    assert "Draw the background environment" in t2i and "<image2>" in t2i
+
+    # create_asset with explicit roles -> first_ref_idx = 1
+    asset = wrap_prompt_with_context(
+        prompt="hero figurine wearing @ref1 in @ref2 palette",
+        mode="create_asset",
+        extra_ref_count=2,
+        extra_ref_roles=["outfit", "style"],
+    )
+    assert "hero figurine wearing <image1> in <image2> palette" in asset
+    assert "Transfer the clothing design" in asset and "<image1>" in asset
+    assert "Match the color palette, lighting mood, and rendering style of user reference <image2>." in asset
+
+    # Mixed auto + explicit role where auto ref is already mentioned in prompt
+    mixed = wrap_prompt_with_context(
+        prompt="replace with @ref1 and match @ref2",
+        mode="generative_fill",
+        has_masked_hole_ref=True,
+        has_overview_ref=True,
+        extra_ref_count=2,
+        extra_ref_roles=["auto", "style"],
+    )
+    assert "replace with <image3> and match <image4>" in mixed
+    assert "Incorporate visual details from user reference <image3>" not in mixed
+    assert "Match the color palette, lighting mood, and rendering style of user reference <image4>." in mixed

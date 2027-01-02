@@ -27,6 +27,25 @@ MaskContextMode = Literal["auto", "preserve_scene", "gray_hole"]
 
 DraftTierOption = Literal["auto", "0.5K", "1K"]
 
+RefRole = Literal[
+    "auto",
+    "object",
+    "outfit",
+    "face",
+    "hair",
+    "style",
+    "texture",
+    "background",
+]
+
+
+class RefImageSpec(BaseModel):
+    """User-supplied reference image with an optional semantic role and note."""
+
+    path: str
+    role: RefRole = "auto"
+    note: str = ""
+
 
 class BBox(BaseModel):
     """Integer canvas bounding box `[x1, y1, x2, y2]` with exclusive bottom-right."""
@@ -175,6 +194,7 @@ class DraftRequest(BaseModel):
         default_factory=list,
         validation_alias=AliasChoices("ref_image_paths", "ref_images"),
     )
+    ref_specs: list[RefImageSpec] = Field(default_factory=list)
     num_candidates: int = Field(default=3, ge=1, le=6)
     seed: int | None = None
     seeds: list[int] | None = None

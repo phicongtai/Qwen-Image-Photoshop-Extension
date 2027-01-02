@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import gc
 import json
 import logging
 import os
 import re
 import secrets
+import shutil
 import signal
 import sys
 import threading
@@ -37,6 +39,7 @@ from .image_pipeline import (
     exact_fit_rgba,
     has_transparency,
     is_expand_intent,
+    is_inverted_background_mask,
     load_mask,
     load_rgba,
     pad_native_1to1_rgba,
@@ -44,6 +47,7 @@ from .image_pipeline import (
     prepare_global_overview,
     prepare_inpaint_mask_and_init,
     prepare_inpaint_mask_and_init_1to1,
+    prepare_reference_image,
     resolve_inference_expand_px,
     resolve_mask_context_mode,
     resolve_mask_expand_px,
@@ -54,7 +58,7 @@ from .image_pipeline import (
     unpad_aspect_rgba,
     wrap_prompt_with_context,
 )
-from .ipc_watcher import FileIPCWatcher
+from .ipc_watcher import FileIPCWatcher, write_json_atomic
 from .planner import (
     ResolutionPlan,
     compute_canvas_snap_bbox,
@@ -229,6 +233,10 @@ class NotFoundError(LookupError):
 class BackendService:
     """Core orchestration service shared identically by FastAPI routes and File-Queue IPC."""
 
+    _MAX_JOB_RECORDS = 200
+    _MAX_CANCELLED_IDS = 200
+    _HW_CACHE_TTL_SEC = 30.0
+
     def __init__(
         self,
         settings: AppSettings,
@@ -241,16 +249,87 @@ class BackendService:
         self.ipc_watcher: FileIPCWatcher | None = None
         self._lock = threading.Lock()
         self._jobs: dict[str, dict[str, Any]] = {}
-        self._cancelled_jobs: set[str] = set()
+        self._cancelled_jobs: dict[str, None] = {}
+        self._hw_cache: tuple[float, HardwareInfo] | None = None
 
     def attach_ipc_watcher(self, watcher: FileIPCWatcher | None) -> None:
         """Attach the active File-Queue IPC watcher for live progress mirroring."""
         self.ipc_watcher = watcher
 
+    def terminate_all_processes(self) -> int:
+        """Terminate any live backend subprocesses and run garbage collection."""
+        terminated = 0
+        terminate_fn = getattr(self.runner, "terminate_all", None)
+        if callable(terminate_fn):
+            try:
+                terminated = int(terminate_fn() or 0)
+            except Exception:
+                logger.warning("Failed to terminate all runner subprocesses", exc_info=True)
+        gc.collect()
+        return terminated
+
+    def prune_old_jobs(self, keep: int = 30) -> int:
+        """Remove oldest job session directories under `work_dir`, keeping the latest `keep`."""
+        work_dir = self.settings.work_dir
+        if not work_dir.is_dir():
+            return 0
+        keep_n = max(0, int(keep))
+        with self._lock:
+            active_sessions = {
+                str(rec["session_id"])
+                for rec in self._jobs.values()
+                if rec.get("session_id") and rec.get("status") in ("queued", "running")
+            }
+        entries: list[tuple[float, Path]] = []
+        for child in work_dir.iterdir():
+            if not child.is_dir():
+                continue
+            try:
+                mtime = child.stat().st_mtime
+            except OSError:
+                continue
+            entries.append((mtime, child))
+        entries.sort(key=lambda item: item[0], reverse=True)
+        removed = 0
+        for _, child in entries[keep_n:]:
+            if child.name in active_sessions:
+                continue
+            try:
+                shutil.rmtree(child, ignore_errors=False)
+                removed += 1
+            except OSError:
+                logger.debug("Could not prune old job directory: %s", child)
+        return removed
+
+    def _prune_memory_locked(self) -> None:
+        if len(self._jobs) > self._MAX_JOB_RECORDS:
+            removable = [
+                (rec.get("updated_at", 0.0), jid)
+                for jid, rec in self._jobs.items()
+                if rec.get("status") not in ("queued", "running")
+            ]
+            removable.sort(key=lambda item: item[0])
+            excess = len(self._jobs) - self._MAX_JOB_RECORDS
+            for _, jid in removable[:excess]:
+                self._jobs.pop(jid, None)
+        while len(self._cancelled_jobs) > self._MAX_CANCELLED_IDS:
+            oldest = next(iter(self._cancelled_jobs))
+            self._cancelled_jobs.pop(oldest, None)
+
     def _get_hardware_and_profile(
-        self, requested_profile: str | None = None
+        self,
+        requested_profile: str | None = None,
+        force_refresh: bool = False,
     ) -> tuple[HardwareInfo, HardwareProfile]:
-        hw = detect_hardware()
+        now = time.monotonic()
+        with self._lock:
+            cached = self._hw_cache
+        if force_refresh or cached is None or (now - cached[0]) >= self._HW_CACHE_TTL_SEC:
+            hw = detect_hardware()
+            with self._lock:
+                self._hw_cache = (now, hw)
+        else:
+            hw = cached[1]
         target = requested_profile or self.settings.hardware_profile
         profile = resolve_profile(target, hw)
         return hw, profile
@@ -352,6 +431,7 @@ class BackendService:
         }
         with self._lock:
             self._jobs[resolved_id] = record
+            self._prune_memory_locked()
         self._publish_progress(record)
         return resolved_id
 
@@ -544,6 +624,44 @@ class BackendService:
             snap_bbox=snap_bbox,
         )
 
+    def _prepare_session_refs(
+        self,
+        req: DraftRequest,
+        session_dir: Path,
+        profile: HardwareProfile,
+    ) -> tuple[list[Path], list[dict[str, str]]]:
+        """Validate, orient, resize, and normalize user reference inputs for a session."""
+        raw_specs: list[tuple[str, str, str]] = []
+        if req.ref_specs:
+            for spec in req.ref_specs:
+                raw_specs.append((spec.path, spec.role, spec.note))
+        else:
+            for raw_path in req.ref_image_paths:
+                raw_specs.append((raw_path, "auto", ""))
+
+        max_ref_side = 768 if profile.name == "ultra_low" else 1024
+        refs_dir = session_dir / "refs"
+        prepared_paths: list[Path] = []
+        prepared_specs: list[dict[str, str]] = []
+        for raw_path, role, note in raw_specs[:10]:
+            resolved = _resolve_portable_path(raw_path, self.settings)
+            if resolved is None or not resolved.is_file():
+                logger.warning("Skipping missing reference image: %s", raw_path)
+                continue
+            out_path = refs_dir / f"ref_{len(prepared_paths) + 1}.png"
+            try:
+                prepare_reference_image(resolved, out_path, max_side=max_ref_side)
+            except Exception as exc:
+                logger.warning(
+                    "Skipping unreadable reference image %s: %s", resolved, exc
+                )
+                continue
+            prepared_paths.append(out_path)
+            prepared_specs.append(
+                {"path": str(out_path), "role": str(role or "auto"), "note": str(note or "")}
+            )
+        return prepared_paths, prepared_specs
+
     def run_draft(self, req: DraftRequest) -> DraftResponse:
         """Execute Stage 1: generate fast draft preview candidates with distinct saved seeds."""
         session_id = uuid.uuid4().hex[:12]
@@ -562,6 +680,7 @@ class BackendService:
             effective_mask_expand_px = 0
             effective_context_mode: str | None = None
             has_scene_preserve_mask = False
+            extra_refs, extra_ref_specs = self._prepare_session_refs(req, session_dir, profile)
             if is_asset_mode:
                 asset_w = req.width or req.doc_w
                 asset_h = req.height or req.doc_h
@@ -585,11 +704,6 @@ class BackendService:
                     and preset.supports_rgba
                 )
                 overview_clean: Path | None = None
-                extra_refs = []
-                for raw_ref in req.ref_image_paths:
-                    resolved_ref = _resolve_portable_path(raw_ref, self.settings)
-                    if resolved_ref is not None and resolved_ref.is_file():
-                        extra_refs.append(resolved_ref)
                 draft_init_path: Path | None = None
                 draft_mask_path: Path | None = None
                 draft_strength: float | None = None
@@ -661,12 +775,6 @@ class BackendService:
                             overview_src, max_dim=512, output_path=overview_clean
                         )
 
-                extra_refs = []
-                for extra_ref in req.ref_image_paths:
-                    extra_path = _resolve_portable_path(extra_ref, self.settings)
-                    if extra_path is not None and extra_path.is_file():
-                        extra_refs.append(extra_path)
-
                 resolved_mask = _resolve_portable_path(req.local_mask_path, self.settings)
                 masked_mode = req.mode in (
                     "generative_fill",
@@ -680,8 +788,35 @@ class BackendService:
                 has_masked_hole_ref = False
                 draft_ref_images = []
 
-                is_expand_like = (req.mode == "generative_expand") or is_expand_intent(req.prompt)
-                expand_mode_key = "generative_expand" if is_expand_like else req.mode
+                effective_mode = req.mode
+                if (
+                    masked_mode
+                    and effective_mode == "generative_expand"
+                    and resolved_crop is not None
+                    and resolved_mask is not None
+                    and resolved_crop.is_file()
+                    and resolved_mask.is_file()
+                    and not is_expand_intent(req.prompt)
+                ):
+                    crop_rgba_chk = load_rgba(resolved_crop)
+                    mask_arr_chk = load_mask(
+                        resolved_mask,
+                        target_size=(crop_rgba_chk.shape[1], crop_rgba_chk.shape[0]),
+                    )
+                    inside_chk = mask_arr_chk > 127
+                    has_transparent_inside = (
+                        bool(np.any(crop_rgba_chk[inside_chk, 3] < 250))
+                        if bool(np.any(inside_chk))
+                        else False
+                    )
+                    if not has_transparent_inside:
+                        effective_mode = "generative_fill"
+                        _log_stage(
+                            "MODE GUARD downgraded false generative_expand -> generative_fill (opaque selection)"
+                        )
+
+                is_expand_like = (effective_mode == "generative_expand") or is_expand_intent(req.prompt)
+                expand_mode_key = "generative_expand" if is_expand_like else effective_mode
 
                 if (
                     masked_mode
@@ -717,8 +852,17 @@ class BackendService:
                             requested_expand_px=req.mask_expand_px,
                         )
                     mask_coverage = compute_mask_coverage(resolved_mask)
+                    is_inv_bg = (
+                        False
+                        if is_expand_like
+                        else is_inverted_background_mask(resolved_mask)
+                    )
                     effective_context_mode = resolve_mask_context_mode(
-                        req.mask_context_mode, mask_coverage, req.prompt, mode=req.mode
+                        req.mask_context_mode,
+                        mask_coverage,
+                        req.prompt,
+                        mode=effective_mode,
+                        is_inverted_bg=is_inv_bg,
                     )
                     draft_init_path, draft_mask_path, draft_masked_ref_path = (
                         prepare_inpaint_mask_and_init(
@@ -767,24 +911,26 @@ class BackendService:
                         draft_ref_images.append(overview_clean)
                     draft_ref_images.extend(extra_refs)
 
+            effective_mode = req.mode if is_asset_mode else effective_mode
             wrapped_prompt = wrap_prompt_with_context(
                 prompt=req.prompt,
                 spatial_hint=spatial_hint,
                 preserve_rgba=effective_preserve_rgba,
                 rgba_prefix=preset.rgba_prefix,
                 rgba_suffix=preset.rgba_suffix,
-                mode=req.mode,
+                mode=effective_mode,
                 has_masked_hole_ref=has_masked_hole_ref,
                 has_scene_preserve_mask=has_scene_preserve_mask,
                 has_overview_ref=bool(overview_clean is not None),
                 extra_ref_count=len(extra_refs),
+                extra_ref_roles=[s["role"] for s in extra_ref_specs],
                 native_prompt_boost=bool(req.native_prompt_boost),
             )
 
             seeds = self._allocate_seeds(req.seeds, req.num_candidates)
             total_steps = max(1, len(seeds) * res_plan.draft_steps)
             _log_stage(
-                f"DRAFT START session={session_id} mode={req.mode} "
+                f"DRAFT START session={session_id} mode={effective_mode} "
                 f"ctx={effective_context_mode or 'none'} "
                 f"crop={res_plan.crop_w}x{res_plan.crop_h} -> draft={res_plan.draft_w}x{res_plan.draft_h} "
                 f"tier={res_plan.tier} candidates={len(seeds)}"
@@ -838,29 +984,13 @@ class BackendService:
                         round(ry2, 5),
                     ]
 
+            draft_fallback_used = False
             candidates: list[DraftCandidate] = []
             for idx, seed in enumerate(seeds):
                 if self._is_cancelled(job_id):
                     raise JobCancelledError(f"Job {job_id} was cancelled")
 
                 out_path = drafts_dir / f"draft_{idx}_seed_{seed}.png"
-                gen_req = GenerationRequest(
-                    prompt=wrapped_prompt,
-                    width=res_plan.draft_w,
-                    height=res_plan.draft_h,
-                    steps=res_plan.draft_steps,
-                    seed=seed,
-                    ref_images=draft_ref_images,
-                    output_path=out_path,
-                    preserve_rgba=effective_preserve_rgba,
-                    is_draft=True,
-                    init_image=draft_init_path,
-                    mask_image=draft_mask_path,
-                    strength=draft_strength,
-                    cfg_scale=req.cfg_scale,
-                    sampler=req.sampler,
-                )
-
                 base_step = idx * res_plan.draft_steps
 
                 def _on_progress(
@@ -884,11 +1014,137 @@ class BackendService:
                     )
 
                 _log_stage(f"DRAFT {idx + 1}/{len(seeds)} seed={seed}")
-                generated_path = Path(
-                    self.runner.run_generation(
-                        job_id, gen_req, preset, profile, on_progress=_on_progress
+                while True:
+                    gen_req = GenerationRequest(
+                        prompt=wrapped_prompt,
+                        width=res_plan.draft_w,
+                        height=res_plan.draft_h,
+                        steps=res_plan.draft_steps,
+                        seed=seed,
+                        ref_images=draft_ref_images,
+                        output_path=out_path,
+                        preserve_rgba=effective_preserve_rgba,
+                        is_draft=True,
+                        init_image=draft_init_path,
+                        mask_image=draft_mask_path,
+                        strength=draft_strength,
+                        cfg_scale=req.cfg_scale,
+                        sampler=req.sampler,
                     )
-                )
+                    try:
+                        generated_path = Path(
+                            self.runner.run_generation(
+                                job_id, gen_req, preset, profile, on_progress=_on_progress
+                            )
+                        )
+                        break
+                    except RuntimeError as exc:
+                        if (
+                            draft_fallback_used
+                            or not is_vram_oom_error(exc)
+                            or self._is_cancelled(job_id)
+                            or max(res_plan.draft_w, res_plan.draft_h) <= 640
+                        ):
+                            raise
+                        draft_fallback_used = True
+                        fallback_plan = plan_resolution(
+                            mask_w=res_plan.crop_w,
+                            mask_h=res_plan.crop_h,
+                            doc_w=req.doc_w,
+                            doc_h=req.doc_h,
+                            profile=profile,
+                            base_padding_ratio=0.0,
+                            final_steps=req.final_steps or preset.steps,
+                            draft_steps=res_plan.draft_steps,
+                            draft_tier="0.5K",
+                            render_tier=res_plan.tier if req.render_tier != "auto" else "auto",
+                        )
+                        if (fallback_plan.draft_w, fallback_plan.draft_h) == (
+                            res_plan.draft_w,
+                            res_plan.draft_h,
+                        ):
+                            raise
+                        _log_stage(
+                            f"DRAFT VRAM OOM at {res_plan.draft_w}x{res_plan.draft_h} -> "
+                            f"stepping down draft to 0.5K ({fallback_plan.draft_w}x{fallback_plan.draft_h})"
+                        )
+                        self._update_job(
+                            job_id,
+                            step=base_step,
+                            total_steps=total_steps,
+                            message=(
+                                f"VRAM OOM at {res_plan.draft_w}x{res_plan.draft_h}; "
+                                f"retrying draft at 0.5K ({fallback_plan.draft_w}x{fallback_plan.draft_h})..."
+                            ),
+                        )
+                        res_plan = res_plan.model_copy(
+                            update={
+                                "draft_w": fallback_plan.draft_w,
+                                "draft_h": fallback_plan.draft_h,
+                            }
+                        )
+                        if (
+                            not is_asset_mode
+                            and masked_mode
+                            and resolved_crop is not None
+                            and resolved_mask is not None
+                            and resolved_crop.is_file()
+                            and resolved_mask.is_file()
+                        ):
+                            if effective_preserve_rgba and (
+                                req.mask_expand_px is None or req.mask_expand_px < 0
+                            ):
+                                fb_infer_expand_px = 0
+                            else:
+                                fb_infer_expand_px = resolve_inference_expand_px(
+                                    resolved_mask,
+                                    effective_mask_expand_px,
+                                    res_plan.draft_w,
+                                    res_plan.draft_h,
+                                    mode=expand_mode_key,
+                                    lock_original_alpha=False,
+                                    requested_expand_px=req.mask_expand_px,
+                                )
+                            draft_init_path, draft_mask_path, draft_masked_ref_path = (
+                                prepare_inpaint_mask_and_init(
+                                    local_crop_path=resolved_crop,
+                                    local_mask_path=resolved_mask,
+                                    target_w=res_plan.draft_w,
+                                    target_h=res_plan.draft_h,
+                                    out_dir=session_dir / "conditioning",
+                                    prefix="draft_safe",
+                                    mask_expand_px=fb_infer_expand_px,
+                                    soft_ref_edge_sigma=1.5 if fb_infer_expand_px > 0 else 0.0,
+                                )
+                            )
+                            draft_ref_images = [
+                                draft_init_path
+                                if effective_context_mode == "preserve_scene"
+                                else draft_masked_ref_path
+                            ]
+                            if overview_clean is not None:
+                                draft_ref_images.append(overview_clean)
+                            draft_ref_images.extend(extra_refs)
+                        elif (
+                            not is_asset_mode
+                            and req.mode == "global_edit"
+                            and resolved_crop is not None
+                            and resolved_crop.is_file()
+                        ):
+                            draft_global_safe = (
+                                session_dir / "conditioning" / "draft_global_safe.png"
+                            )
+                            padded_safe, _ = pad_to_aspect_rgba(
+                                resolved_crop, res_plan.draft_w, res_plan.draft_h
+                            )
+                            save_rgba(padded_safe, draft_global_safe)
+                            draft_ref_images = [draft_global_safe]
+                            if overview_clean is not None:
+                                draft_ref_images.append(overview_clean)
+                            draft_ref_images.extend(extra_refs)
+                            draft_init_path = (
+                                draft_global_safe if req.global_edit_strength < 0.99 else None
+                            )
                 cand_context_path: str | None = None
                 if (
                     ctx_rgba_arr is not None
@@ -941,7 +1197,7 @@ class BackendService:
             session_data = {
                 "session_id": session_id,
                 "draft_job_id": job_id,
-                "mode": req.mode,
+                "mode": effective_mode,
                 "prompt": req.prompt,
                 "wrapped_prompt": wrapped_prompt,
                 "doc_w": req.doc_w,
@@ -980,6 +1236,7 @@ class BackendService:
                 ),
                 "ref_images": [str(p) for p in draft_ref_images],
                 "extra_ref_images": [str(p) for p in extra_refs],
+                "extra_ref_specs": extra_ref_specs,
                 "has_overview_ref": bool(overview_clean is not None),
                 "has_masked_hole_ref": has_masked_hole_ref,
                 "has_scene_preserve_mask": has_scene_preserve_mask,
@@ -1005,16 +1262,13 @@ class BackendService:
                 "candidates": [c.model_dump() for c in candidates],
                 "created_at": time.time(),
             }
-            session_path.write_text(
-                json.dumps(session_data, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            write_json_atomic(session_path, session_data)
 
             response = DraftResponse(
                 job_id=job_id,
                 session_id=session_id,
                 status="completed",
-                mode=req.mode,
+                mode=effective_mode,
                 candidates=candidates,
                 plan=res_plan.model_dump(),
                 spatial_hint=spatial_hint,
@@ -1117,25 +1371,33 @@ class BackendService:
             overview_path = _resolve_portable_path(overview_str, self.settings)
             anchor_bbox = None if is_asset_mode else session_data.get("anchor_bbox")
 
-            if "extra_ref_images" in session_data:
-                extra_ref_images = [
-                    p
-                    for p in (
-                        _resolve_portable_path(raw_p, self.settings)
-                        for raw_p in session_data.get("extra_ref_images", [])
-                    )
-                    if p is not None and p.is_file()
-                ]
+            extra_ref_images: list[Path] = []
+            extra_ref_roles: list[str] = []
+            if session_data.get("extra_ref_specs"):
+                for spec in session_data["extra_ref_specs"]:
+                    if not isinstance(spec, dict):
+                        continue
+                    p = _resolve_portable_path(spec.get("path"), self.settings)
+                    if p is not None and p.is_file():
+                        extra_ref_images.append(p)
+                        extra_ref_roles.append(str(spec.get("role") or "auto"))
+            elif "extra_ref_images" in session_data:
+                for raw_p in session_data.get("extra_ref_images", []):
+                    p = _resolve_portable_path(raw_p, self.settings)
+                    if p is not None and p.is_file():
+                        extra_ref_images.append(p)
+                        extra_ref_roles.append("auto")
             else:
                 skip_names = {"_mask_l.png", "_ref_masked.png"}
-                extra_ref_images = [
-                    p
-                    for raw_p in session_data.get("ref_images", [])
-                    if raw_p not in (local_crop_str, overview_str)
-                    and not any(raw_p.endswith(suffix) for suffix in skip_names)
-                    for p in [_resolve_portable_path(raw_p, self.settings)]
-                    if p is not None and p.is_file()
-                ]
+                for raw_p in session_data.get("ref_images", []):
+                    if raw_p in (local_crop_str, overview_str) or any(
+                        raw_p.endswith(suffix) for suffix in skip_names
+                    ):
+                        continue
+                    p = _resolve_portable_path(raw_p, self.settings)
+                    if p is not None and p.is_file():
+                        extra_ref_images.append(p)
+                        extra_ref_roles.append("auto")
 
             masked_mode = (not is_asset_mode) and mode in (
                 "generative_fill",
@@ -1240,8 +1502,17 @@ class BackendService:
                 final_ref_images.extend(extra_ref_images)
             elif has_masked_hole_ref and local_crop_path is not None and local_mask_path is not None:
                 mask_coverage = compute_mask_coverage(local_mask_path)
+                is_inv_bg = (
+                    False
+                    if is_expand_like
+                    else is_inverted_background_mask(local_mask_path)
+                )
                 effective_context_mode = resolve_mask_context_mode(
-                    req_ctx_mode, mask_coverage, prompt_for_ctx, mode=mode
+                    req_ctx_mode,
+                    mask_coverage,
+                    prompt_for_ctx,
+                    mode=mode,
+                    is_inverted_bg=is_inv_bg,
                 )
                 has_scene_preserve_mask = effective_context_mode == "preserve_scene"
                 use_hole_ref = not has_scene_preserve_mask
@@ -1373,6 +1644,7 @@ class BackendService:
                     has_scene_preserve_mask=has_scene_preserve_mask,
                     has_overview_ref=use_overview_ref,
                     extra_ref_count=len(extra_ref_images),
+                    extra_ref_roles=extra_ref_roles,
                     native_prompt_boost=effective_native_boost,
                 )
             else:
@@ -1466,8 +1738,17 @@ class BackendService:
                                 requested_expand_px=req_exp,
                             )
                         sub_cov = compute_mask_coverage(island_mask_path)
+                        sub_inv_bg = (
+                            False
+                            if is_expand_like
+                            else is_inverted_background_mask(island_mask_path)
+                        )
                         sub_ctx_mode = resolve_mask_context_mode(
-                            req_ctx_mode, sub_cov, prompt_for_ctx, mode=mode
+                            req_ctx_mode,
+                            sub_cov,
+                            prompt_for_ctx,
+                            mode=mode,
+                            is_inverted_bg=sub_inv_bg,
                         )
                         sub_init, sub_mask_l, sub_masked_ref = prepare_inpaint_mask_and_init(
                             local_crop_path=island_crop_path,
@@ -1498,6 +1779,7 @@ class BackendService:
                             has_scene_preserve_mask=(sub_ctx_mode == "preserve_scene"),
                             has_overview_ref=use_overview_ref,
                             extra_ref_count=len(extra_ref_images),
+                            extra_ref_roles=extra_ref_roles,
                             native_prompt_boost=effective_native_boost,
                         )
                         sub_seed = int(req.seed) + idx
@@ -1556,22 +1838,6 @@ class BackendService:
 
             if final_rgba is None:
                 raw_out = final_dir / f"raw_seed_{req.seed}.png"
-                gen_req = GenerationRequest(
-                    prompt=wrapped_prompt,
-                    width=res_plan.final_w,
-                    height=res_plan.final_h,
-                    steps=final_steps,
-                    seed=req.seed,
-                    ref_images=final_ref_images,
-                    output_path=raw_out,
-                    preserve_rgba=preserve_rgba,
-                    is_draft=False,
-                    init_image=init_image,
-                    mask_image=final_mask_path,
-                    strength=strength,
-                    cfg_scale=effective_cfg,
-                    sampler=effective_sampler,
-                )
 
                 self._update_job(
                     job_id,
@@ -1591,151 +1857,8 @@ class BackendService:
                         message=msg,
                     )
 
-                try:
-                    raw_result_path = Path(
-                        self.runner.run_generation(
-                            job_id, gen_req, preset, profile, on_progress=_on_progress
-                        )
-                    )
-                except RuntimeError as exc:
-                    if not is_vram_oom_error(exc) or self._is_cancelled(job_id):
-                        raise
-                    lower_tier = next_lower_tier(res_plan.tier)
-                    if lower_tier is None:
-                        raise
-                    fallback_plan = plan_resolution(
-                        mask_w=res_plan.crop_w,
-                        mask_h=res_plan.crop_h,
-                        doc_w=int(session_data["doc_w"]),
-                        doc_h=int(session_data["doc_h"]),
-                        profile=profile,
-                        base_padding_ratio=0.0,
-                        final_steps=final_steps,
-                        draft_steps=res_plan.draft_steps,
-                        render_tier=lower_tier,
-                    )
-                    if (fallback_plan.final_w, fallback_plan.final_h) == (
-                        res_plan.final_w,
-                        res_plan.final_h,
-                    ):
-                        raise
-                    _log_stage(
-                        f"VRAM OOM at {res_plan.final_w}x{res_plan.final_h} -> "
-                        f"stepping down to Tier {fallback_plan.tier} "
-                        f"({fallback_plan.final_w}x{fallback_plan.final_h})"
-                    )
-                    self._update_job(
-                        job_id,
-                        step=0,
-                        total_steps=final_steps,
-                        message=(
-                            f"VRAM OOM at {res_plan.final_w}x{res_plan.final_h}; "
-                            f"retrying at Tier {fallback_plan.tier} "
-                            f"({fallback_plan.final_w}x{fallback_plan.final_h})..."
-                        ),
-                    )
-                    prev_init_path = final_init_path
-                    final_native_pad_box = None
-                    global_pad_box = None
-                    res_plan = fallback_plan
-                    if (
-                        has_masked_hole_ref
-                        and local_crop_path is not None
-                        and local_mask_path is not None
-                    ):
-                        _fb_h, _fb_w = load_rgba(local_crop_path).shape[:2]
-                        if (
-                            not res_plan.needs_upscale
-                            and _fb_w <= res_plan.final_w
-                            and _fb_h <= res_plan.final_h
-                            and (_fb_w, _fb_h) != (res_plan.final_w, res_plan.final_h)
-                        ):
-                            (
-                                final_init_path,
-                                final_mask_path,
-                                final_masked_ref_path,
-                                final_native_pad_box,
-                            ) = prepare_inpaint_mask_and_init_1to1(
-                                local_crop_path=local_crop_path,
-                                local_mask_path=local_mask_path,
-                                target_w=res_plan.final_w,
-                                target_h=res_plan.final_h,
-                                out_dir=final_dir / "conditioning",
-                                prefix=f"final_seed_{req.seed}_safe",
-                                mask_expand_px=infer_expand_px,
-                                soft_ref_edge_sigma=1.5 if infer_expand_px > 0 else 0.0,
-                            )
-                        else:
-                            final_init_path, final_mask_path, final_masked_ref_path = (
-                                prepare_inpaint_mask_and_init(
-                                    local_crop_path=local_crop_path,
-                                    local_mask_path=local_mask_path,
-                                    target_w=res_plan.final_w,
-                                    target_h=res_plan.final_h,
-                                    out_dir=final_dir / "conditioning",
-                                    prefix=f"final_seed_{req.seed}_safe",
-                                    mask_expand_px=infer_expand_px,
-                                    soft_ref_edge_sigma=1.5 if infer_expand_px > 0 else 0.0,
-                                )
-                            )
-                        final_ref_images = [
-                            final_init_path
-                            if has_scene_preserve_mask
-                            else final_masked_ref_path
-                        ]
-                        if use_overview_ref and overview_path is not None:
-                            final_ref_images.append(overview_path)
-                        final_ref_images.extend(extra_ref_images)
-                        if not (req.strict_layout_lock and init_image != prev_init_path):
-                            init_image = final_init_path
-                    elif (
-                        mode == "global_edit"
-                        and local_crop_path is not None
-                        and local_crop_path.is_file()
-                    ):
-                        final_global_safe = (
-                            final_dir / "conditioning" / f"final_seed_{req.seed}_global_safe.png"
-                        )
-                        _g_fb = load_rgba(local_crop_path)
-                        _g_fb_h, _g_fb_w = _g_fb.shape[:2]
-                        if (
-                            not res_plan.needs_upscale
-                            and _g_fb_w <= res_plan.final_w
-                            and _g_fb_h <= res_plan.final_h
-                        ):
-                            padded_safe, final_native_pad_box = pad_native_1to1_rgba(
-                                _g_fb, res_plan.final_w, res_plan.final_h
-                            )
-                        else:
-                            padded_safe, global_pad_box = pad_to_aspect_rgba(
-                                _g_fb, res_plan.final_w, res_plan.final_h
-                            )
-                        save_rgba(padded_safe, final_global_safe)
-                        if req.global_edit_strength < 0.99:
-                            final_init_path = final_global_safe
-                        else:
-                            final_init_path = None
-                        final_ref_images = [final_global_safe]
-                        if use_overview_ref and overview_path is not None:
-                            final_ref_images.append(overview_path)
-                        final_ref_images.extend(extra_ref_images)
-                        if not (req.strict_layout_lock and layout_lock_cand_path is not None):
-                            init_image = final_init_path
-                    if req.strict_layout_lock and layout_lock_cand_path is not None:
-                        layout_lock_safe = (
-                            final_dir
-                            / "conditioning"
-                            / f"final_seed_{req.seed}_layout_lock_safe.png"
-                        )
-                        save_rgba(
-                            exact_fit_rgba(
-                                load_rgba(layout_lock_cand_path),
-                                res_plan.final_w,
-                                res_plan.final_h,
-                            ),
-                            layout_lock_safe,
-                        )
-                        init_image = layout_lock_safe
+                raw_result_path: Path | None = None
+                while True:
                     gen_req = GenerationRequest(
                         prompt=wrapped_prompt,
                         width=res_plan.final_w,
@@ -1752,11 +1875,169 @@ class BackendService:
                         cfg_scale=effective_cfg,
                         sampler=effective_sampler,
                     )
-                    raw_result_path = Path(
-                        self.runner.run_generation(
-                            job_id, gen_req, preset, profile, on_progress=_on_progress
+                    try:
+                        raw_result_path = Path(
+                            self.runner.run_generation(
+                                job_id, gen_req, preset, profile, on_progress=_on_progress
+                            )
                         )
-                    )
+                        break
+                    except RuntimeError as exc:
+                        if not is_vram_oom_error(exc) or self._is_cancelled(job_id):
+                            raise
+                        lower_tier = next_lower_tier(res_plan.tier)
+                        if lower_tier is None:
+                            raise
+                        fallback_plan = plan_resolution(
+                            mask_w=res_plan.crop_w,
+                            mask_h=res_plan.crop_h,
+                            doc_w=int(session_data["doc_w"]),
+                            doc_h=int(session_data["doc_h"]),
+                            profile=profile,
+                            base_padding_ratio=0.0,
+                            final_steps=final_steps,
+                            draft_steps=res_plan.draft_steps,
+                            render_tier=lower_tier,
+                        )
+                        while (
+                            (fallback_plan.final_w, fallback_plan.final_h)
+                            == (res_plan.final_w, res_plan.final_h)
+                        ):
+                            next_down = next_lower_tier(fallback_plan.tier)
+                            if next_down is None:
+                                raise exc
+                            fallback_plan = plan_resolution(
+                                mask_w=res_plan.crop_w,
+                                mask_h=res_plan.crop_h,
+                                doc_w=int(session_data["doc_w"]),
+                                doc_h=int(session_data["doc_h"]),
+                                profile=profile,
+                                base_padding_ratio=0.0,
+                                final_steps=final_steps,
+                                draft_steps=res_plan.draft_steps,
+                                render_tier=next_down,
+                            )
+                        _log_stage(
+                            f"VRAM OOM at {res_plan.final_w}x{res_plan.final_h} -> "
+                            f"stepping down to Tier {fallback_plan.tier} "
+                            f"({fallback_plan.final_w}x{fallback_plan.final_h})"
+                        )
+                        self._update_job(
+                            job_id,
+                            step=0,
+                            total_steps=final_steps,
+                            message=(
+                                f"VRAM OOM at {res_plan.final_w}x{res_plan.final_h}; "
+                                f"retrying at Tier {fallback_plan.tier} "
+                                f"({fallback_plan.final_w}x{fallback_plan.final_h})..."
+                            ),
+                        )
+                        prev_init_path = final_init_path
+                        final_native_pad_box = None
+                        global_pad_box = None
+                        res_plan = fallback_plan
+                        if (
+                            has_masked_hole_ref
+                            and local_crop_path is not None
+                            and local_mask_path is not None
+                        ):
+                            _fb_h, _fb_w = load_rgba(local_crop_path).shape[:2]
+                            if (
+                                not res_plan.needs_upscale
+                                and _fb_w <= res_plan.final_w
+                                and _fb_h <= res_plan.final_h
+                                and (_fb_w, _fb_h) != (res_plan.final_w, res_plan.final_h)
+                            ):
+                                (
+                                    final_init_path,
+                                    final_mask_path,
+                                    final_masked_ref_path,
+                                    final_native_pad_box,
+                                ) = prepare_inpaint_mask_and_init_1to1(
+                                    local_crop_path=local_crop_path,
+                                    local_mask_path=local_mask_path,
+                                    target_w=res_plan.final_w,
+                                    target_h=res_plan.final_h,
+                                    out_dir=final_dir / "conditioning",
+                                    prefix=f"final_seed_{req.seed}_safe_{res_plan.tier}",
+                                    mask_expand_px=infer_expand_px,
+                                    soft_ref_edge_sigma=1.5 if infer_expand_px > 0 else 0.0,
+                                )
+                            else:
+                                final_init_path, final_mask_path, final_masked_ref_path = (
+                                    prepare_inpaint_mask_and_init(
+                                        local_crop_path=local_crop_path,
+                                        local_mask_path=local_mask_path,
+                                        target_w=res_plan.final_w,
+                                        target_h=res_plan.final_h,
+                                        out_dir=final_dir / "conditioning",
+                                        prefix=f"final_seed_{req.seed}_safe_{res_plan.tier}",
+                                        mask_expand_px=infer_expand_px,
+                                        soft_ref_edge_sigma=1.5 if infer_expand_px > 0 else 0.0,
+                                    )
+                                )
+                            final_ref_images = [
+                                final_init_path
+                                if has_scene_preserve_mask
+                                else final_masked_ref_path
+                            ]
+                            if use_overview_ref and overview_path is not None:
+                                final_ref_images.append(overview_path)
+                            final_ref_images.extend(extra_ref_images)
+                            if not (req.strict_layout_lock and init_image != prev_init_path):
+                                init_image = final_init_path
+                        elif (
+                            mode == "global_edit"
+                            and local_crop_path is not None
+                            and local_crop_path.is_file()
+                        ):
+                            final_global_safe = (
+                                final_dir
+                                / "conditioning"
+                                / f"final_seed_{req.seed}_global_safe_{res_plan.tier}.png"
+                            )
+                            _g_fb = load_rgba(local_crop_path)
+                            _g_fb_h, _g_fb_w = _g_fb.shape[:2]
+                            if (
+                                not res_plan.needs_upscale
+                                and _g_fb_w <= res_plan.final_w
+                                and _g_fb_h <= res_plan.final_h
+                            ):
+                                padded_safe, final_native_pad_box = pad_native_1to1_rgba(
+                                    _g_fb, res_plan.final_w, res_plan.final_h
+                                )
+                            else:
+                                padded_safe, global_pad_box = pad_to_aspect_rgba(
+                                    _g_fb, res_plan.final_w, res_plan.final_h
+                                )
+                            save_rgba(padded_safe, final_global_safe)
+                            if req.global_edit_strength < 0.99:
+                                final_init_path = final_global_safe
+                            else:
+                                final_init_path = None
+                            final_ref_images = [final_global_safe]
+                            if use_overview_ref and overview_path is not None:
+                                final_ref_images.append(overview_path)
+                            final_ref_images.extend(extra_ref_images)
+                            if not (req.strict_layout_lock and layout_lock_cand_path is not None):
+                                init_image = final_init_path
+                        if req.strict_layout_lock and layout_lock_cand_path is not None:
+                            layout_lock_safe = (
+                                final_dir
+                                / "conditioning"
+                                / f"final_seed_{req.seed}_layout_lock_safe_{res_plan.tier}.png"
+                            )
+                            save_rgba(
+                                exact_fit_rgba(
+                                    load_rgba(layout_lock_cand_path),
+                                    res_plan.final_w,
+                                    res_plan.final_h,
+                                ),
+                                layout_lock_safe,
+                            )
+                            init_image = layout_lock_safe
+                if raw_result_path is None:
+                    raise RuntimeError("Final generation produced no output path")
                 if self._is_cancelled(job_id):
                     raise JobCancelledError(f"Job {job_id} was cancelled")
 
@@ -2040,7 +2321,8 @@ class BackendService:
             record = self._jobs.get(job_id)
             if record is None:
                 raise NotFoundError(f"Job not found: {job_id}")
-            self._cancelled_jobs.add(job_id)
+            self._cancelled_jobs[job_id] = None
+            self._prune_memory_locked()
 
         runner_cancelled = False
         try:
@@ -2063,9 +2345,14 @@ class BackendService:
     def free_vram(self) -> FreeVramResponse:
         """Release cached model weights / VRAM held by the underlying engine."""
         freed = bool(self.runner.free_vram())
+        collected = gc.collect()
         return FreeVramResponse(
             freed=freed,
-            message="VRAM released" if freed else "No active VRAM reservation to release",
+            message=(
+                f"VRAM released (gc collected {collected} objects)"
+                if freed
+                else "No active VRAM reservation to release"
+            ),
         )
 
     def dispatch_action(self, action: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
@@ -2101,8 +2388,12 @@ class BackendService:
             if normalized in ("free_vram", "vram/free"):
                 return 200, self.free_vram().model_dump()
             if normalized == "shutdown":
-                watcher_stop = self.ipc_watcher.stop if self.ipc_watcher is not None else None
-                _schedule_process_shutdown(on_before_exit=watcher_stop)
+                def _before_ipc_exit() -> None:
+                    if self.ipc_watcher is not None:
+                        self.ipc_watcher.stop()
+                    self.terminate_all_processes()
+
+                _schedule_process_shutdown(on_before_exit=_before_ipc_exit)
                 return 200, {"ok": True, "message": "Backend shutting down"}
             # Support REST-style dynamic paths used by the ES5 CEP File-IPC client.
             if normalized.startswith("jobs/"):
@@ -2161,6 +2452,7 @@ def create_app(
     async def lifespan(_app: FastAPI):
         resolved_settings.work_dir.mkdir(parents=True, exist_ok=True)
         resolved_settings.ipc_dir.mkdir(parents=True, exist_ok=True)
+        service.prune_old_jobs(keep=30)
         if start_ipc:
             _attach_visible_windows_console()
             ipc_watcher.start()
@@ -2169,6 +2461,7 @@ def create_app(
         finally:
             if start_ipc:
                 ipc_watcher.stop()
+            service.terminate_all_processes()
 
     application = FastAPI(
         title="Qwen Image Local Backend",
@@ -2256,7 +2549,11 @@ def create_app(
 
     @application.post("/shutdown")
     def post_shutdown() -> dict[str, Any]:
-        _schedule_process_shutdown(on_before_exit=ipc_watcher.stop)
+        def _before_http_exit() -> None:
+            ipc_watcher.stop()
+            service.terminate_all_processes()
+
+        _schedule_process_shutdown(on_before_exit=_before_http_exit)
         return {"ok": True, "message": "Backend shutting down"}
 
     return application

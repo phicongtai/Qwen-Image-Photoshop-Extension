@@ -40,9 +40,13 @@ behavior.
    - Strip SD 1.5/SDXL tag-soup (`masterpiece, best quality, 8k, ultra detailed, photorealistic, trending on artstation`).
 5. **Never Put Dimensions or Aspect Ratios in Prompt Text**:
    - Strip `2K`, `4K`, `8K`, `16:9`, `1920x804`, etc. Dimensions belong strictly to runtime `-W`/`-H` parameters.
-6. **Strict Multi-Image Referencing (`<image1>`, `<image2>`, ...)**:
-   - Refer to input images strictly as `<image1>`, `<image2>`, ..., `<imageN>` (up to 10 images).
-   - Never use vague phrases like *"the first image"* or *"the uploaded photo"*.
+6. **Strict 3-Tier Multi-Image Referencing (`<image1>`, `<image2>`, `<image3>..`, and `@ref1` Shorthand)**:
+   - Refer to input images strictly by tag (up to 10 total images), never vague phrases like *"the first image"* or *"the uploaded photo"*.
+   - Keep the **3 image tiers** strictly separated (in masked edits with `mask < 70%`, `global_overview.png` stays intact as `<image2>`):
+     - **`<image1>` (Target Crop)**: Masked crop + ~35% surrounding local context (`preserve_scene` or `gray_hole`).
+     - **`<image2>` (Global Scene Context — *masked edits with `mask < 70%` only*)**: Full original-photo overview used **strictly** for global lighting, palette, and environment harmony — **NOT** a user reference input. Do **NOT** copy unrelated subjects or objects from `<image2>`.
+     - **`<image3>..<imageN>` *(with overview)* | `<image2>..<imageN>` *(no overview: `mask >= 70%` or `global_edit`)* | `<image1>..<imageN>` *(`create_asset`)* (User Reference Inputs)**: User-supplied references for object, outfit, face, hair, style, texture, or background transfer.
+   - **Qwen Studio `@ref1`, `@ref2`, ... Shorthand (Recommended)**: In Qwen Studio, write **`@ref1`**, **`@ref2`**, ... (or **`[ref1]`**, **`[ref2]`**, ...). The backend automatically translates each alias to the exact `<imageK>` slot (`<image3>` when overview is present, `<image2>` without overview, `<image1>` in `Create Asset`) so you never miscount. When writing standalone prompts (without backend translation), use the explicit `<imageK>` tag matching the active tier layout.
    - **Avoid Double-Wrapping**: When targeting the Qwen Studio Photoshop panel with `Native Prompt Boost: ON`, keep the action body clean without repeating outer boilerplate (`Edit <image1>: Edit <image1>: ...`).
 7. **Exact Quoted Typography (`"..."`)**:
    - Wrap every rendered text string verbatim in double quotes `"..."`, paired immediately with its font style and spatial placement. Never put unrendered placeholder words in quotes.
@@ -56,11 +60,14 @@ behavior.
 ### Formula A — Image Editing, Global Realism Upgrade, Inpainting & Cleanup (`PE-I2I` Work-Order)
 
 ```text
-[Direct Action on <image1> (what to upgrade, change, or remove)] +
-[Strict Preservation Anchor (exact geometry, proportions, silhouette, lighting direction, palette)] +
+[Direct Action on <image1> (what to upgrade, change, insert, or remove)] +
+[Strict Preservation Anchor (exact geometry, proportions, pose, silhouette, lighting direction, palette)] +
 [Selective Material & Photometric Grounding (1–2 physical materials per key zone + smooth resting areas + lighting/DOF match)] +
-[Optional <image2..N> Role (ambient context, object transfer, or style reference)]
+[Optional <image2> Global Scene Context (masked edits with mask < 70%: original-photo lighting, palette, and environment harmony ONLY — not a copy source)] +
+[Optional <image3..N> / @ref1..K User Reference Inputs with explicit Role (object, outfit, face, hair, style, texture, background)]
 ```
+
+- **Slot Mapping Quick-Check**: With `<image2>` global overview present (`mask < 70%`), user references start at **`<image3>`** (`@ref1` → `<image3>`, `@ref2` → `<image4>`). When no overview is sent (`mask >= 70%` or `global_edit`), user references start at **`<image2>`** (`@ref1` → `<image2>`). In `Create Asset` (`create_asset`), user references start at **`<image1>`** (`@ref1` → `<image1>`).
 
 - **Global Realism / 3D-to-Photo Upgrade (`global_edit`)**: Lock exact architecture, proportions, framing, and lighting direction of `<image1>`. Upgrade 3–4 hero zones with concrete physical materials while explicitly specifying clean smooth resting surfaces (sky/mist/calm water). Omit `"camera grain"` unless matching a noisy real photo.
 - **Large-Mask Background Cleanup (`mask >= 45%`, `Preserve Scene` Mode)**: Do **not** mention a gray hole. State clearly to remove clutter/bystanders inside the masked area while reconstructing authentic continuous architecture, perspective, lighting direction, shadows, DOF, and real camera grain matching the unmasked photo.
@@ -101,7 +108,7 @@ Whenever the user provides a goal or draft prompt, execute these 4 steps in orde
    - [ ] **4. Over-baked texture / unwanted grain?** Excess sharpening on every surface or `"camera grain"` on a clean 3D/CG render? → Balance focal materials with smooth resting surfaces; keep grain only for real-photo matching.
    - [ ] **5. Tag soup?** Comma-separated quality buzzwords (`8k, masterpiece, photorealistic`)? → Convert to natural visual prose.
    - [ ] **6. Missing preservation anchor?** (Edits) Does it explicitly lock untouched regions, geometry, pose, lighting, and perspective?
-   - [ ] **7. Vague image reference?** Uses *"the first image"* instead of `<image1>`/`<image2>`? → Standardize tags.
+   - [ ] **7. Vague or miscounted image reference?** Uses *"the first image"*, conflates `<image2>` global overview with a user reference, or miscounts `<image3>` vs `<image2>`? → Use the 3-tier layout (`@ref1`/`@ref2` in Qwen Studio, or exact `<imageK>` tags for standalone prompts).
    - [ ] **8. Resolution/ratio in text?** Contains `2K`, `4K`, `16:9`, `1920x804`? → Remove.
    - [ ] **9. Unquoted or ambiguous text?** Wrap exact rendered text strings verbatim in `"..."` with style & placement.
    - [ ] **10. Bloated / repetitive length?** Compress multi-bullet checklists into 1 tight paragraph (~45–100 words).

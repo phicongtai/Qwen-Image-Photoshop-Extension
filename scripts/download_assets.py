@@ -12,7 +12,11 @@ import argparse
 import hashlib
 import json
 import os
+import re
+import shutil
+import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 import zipfile
@@ -166,6 +170,9 @@ BACKEND_ASSET_PATTERNS: Dict[str, Tuple[str, ...]] = {
 
 USER_AGENT = "Qwen-Image-Photoshop-Extension-AssetHelper/1.0"
 CHUNK_SIZE = 1024 * 1024  # 1 MiB
+SD_VERSION_META_FILE = ".version.json"
+_COMMIT_HEX_RE = re.compile(r"([0-9a-fA-F]{7,40})$")
+_CLI_COMMIT_RE = re.compile(r"\bcommit\s+([0-9a-fA-F]{7,40})\b", re.IGNORECASE)
 
 
 def get_project_root() -> Path:
@@ -288,14 +295,210 @@ def format_bytes(size: int) -> str:
     return f"{size} B"
 
 
-def resolve_github_release_urls(api_url: str, backend: str) -> List[Tuple[str, str]]:
-    """Query GitHub latest release API for matching stable-diffusion.cpp ZIP assets."""
-    req = urllib.request.Request(
-        api_url,
-        headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
-    )
+_VIRTUAL_ADAPTER_RE = re.compile(
+    r"(Microsoft\s+Basic\s+Display|Remote\s+Display|Virtual|Citrix|VMware|Parsec|Hyper-V|Mirror|Indirect|RDP)",
+    re.IGNORECASE,
+)
+
+
+def detect_backend() -> str:
+    """Auto-detect compute backend: cuda via nvidia-smi, else vulkan (real GPU) or cpu."""
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi:
+        try:
+            proc = subprocess.run(
+                [nvidia_smi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and any(line.strip() for line in proc.stdout.splitlines()):
+                return "cuda"
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if os.name == "nt":
+        ps_exe = shutil.which("powershell")
+        if ps_exe:
+            ps_query = (
+                "Get-CimInstance -ClassName Win32_VideoController -ErrorAction Stop | "
+                "Where-Object { $_.Name -and ($_.AdapterRAM -gt 0) } | "
+                "ForEach-Object { $_.Name.ToString().Trim() }"
+            )
+            try:
+                proc = subprocess.run(
+                    [ps_exe, "-NoProfile", "-Command", ps_query],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    for raw in proc.stdout.splitlines():
+                        name = raw.strip()
+                        if name and not _VIRTUAL_ADAPTER_RE.search(name):
+                            return "vulkan"
+            except (OSError, subprocess.SubprocessError):
+                pass
+    else:
+        vulkaninfo = shutil.which("vulkaninfo")
+        if vulkaninfo:
+            try:
+                proc = subprocess.run(
+                    [vulkaninfo, "--summary"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                if proc.returncode == 0:
+                    return "vulkan"
+            except (OSError, subprocess.SubprocessError):
+                pass
+
+    return "cpu"
+
+
+def compute_sha256(file_path: Path) -> str:
+    """Compute SHA-256 hex digest of an existing file."""
+    hasher = hashlib.sha256()
+    with open(file_path, "rb") as fh:
+        while True:
+            chunk = fh.read(CHUNK_SIZE)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest()
+
+
+def parse_content_range_total(header_val: Optional[str]) -> int:
+    """Extract total byte length from a Content-Range header, or 0 if unknown."""
+    if not header_val or "/" not in header_val:
+        return 0
+    total_part = header_val.rsplit("/", 1)[1].strip()
+    return int(total_part) if total_part.isdigit() else 0
+
+
+def is_valid_existing_file(path: Path, expected_sha256: Optional[str] = None) -> bool:
+    """Return True if file exists, is non-empty, and matches expected SHA-256 when set."""
+    if not path.is_file():
+        return False
+    try:
+        if path.stat().st_size <= 0:
+            return False
+    except OSError:
+        return False
+    if expected_sha256:
+        try:
+            digest = compute_sha256(path)
+            return digest.lower() == expected_sha256.strip().lower()
+        except OSError:
+            return False
+    return True
+
+
+def extract_commit_from_tag(tag_name: str) -> str:
+    """Extract trailing 7-40 hex commit hash from a GitHub release tag."""
+    if not tag_name:
+        return ""
+    match = _COMMIT_HEX_RE.search(tag_name.strip())
+    return match.group(1).lower() if match else ""
+
+
+def read_sd_version_meta(sd_bin_dir: Path) -> Dict[str, str]:
+    """Read persisted stable-diffusion.cpp version metadata if present."""
+    meta_path = sd_bin_dir / SD_VERSION_META_FILE
+    if not meta_path.is_file():
+        return {}
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k): str(v) if not isinstance(v, list) else v for k, v in data.items()}  # type: ignore[return-value]
+    except (OSError, ValueError, json.JSONDecodeError):
+        pass
+    return {}
+
+
+def write_sd_version_meta(
+    sd_bin_dir: Path,
+    tag_name: str,
+    commit: str,
+    published_at: str,
+    backend: str,
+    assets: List[str],
+) -> None:
+    """Atomically write stable-diffusion.cpp version metadata to SD_BIN_DIR."""
+    sd_bin_dir.mkdir(parents=True, exist_ok=True)
+    meta_path = sd_bin_dir / SD_VERSION_META_FILE
+    tmp_path = meta_path.with_name(meta_path.name + ".tmp")
+    payload = {
+        "tag_name": tag_name,
+        "commit": commit.lower() if commit else "",
+        "published_at": published_at,
+        "backend": backend,
+        "assets": list(assets),
+        "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    tmp_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, meta_path)
+
+
+def get_local_sd_version(sd_cli_path: Path, sd_bin_dir: Path) -> Tuple[str, str]:
+    """Return (tag_name, commit) for the local stable-diffusion.cpp installation."""
+    meta = read_sd_version_meta(sd_bin_dir)
+    tag_name = str(meta.get("tag_name", "")).strip()
+    commit = str(meta.get("commit", "")).strip().lower()
+
+    if sd_cli_path.is_file():
+        try:
+            proc = subprocess.run(
+                [str(sd_cli_path), "--version"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            combined = f"{proc.stdout or ''}\n{proc.stderr or ''}"
+            match = _CLI_COMMIT_RE.search(combined)
+            if match:
+                cli_commit = match.group(1).lower()
+                if not commit:
+                    commit = cli_commit
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if not commit and tag_name:
+        commit = extract_commit_from_tag(tag_name)
+    return tag_name, commit
+
+
+def is_sd_version_match(local_tag: str, local_commit: str, remote_tag: str, remote_commit: str) -> bool:
+    """Compare local and remote release tag/commit (case-insensitive prefix match on 7+ hex)."""
+    if local_commit and remote_commit:
+        lc = local_commit.lower()
+        rc = remote_commit.lower()
+        if len(lc) >= 7 and len(rc) >= 7 and (lc.startswith(rc) or rc.startswith(lc)):
+            return True
+        if lc != rc:
+            return False
+    if local_tag and remote_tag:
+        return local_tag.strip().lower() == remote_tag.strip().lower()
+    return False
+
+
+def resolve_github_release_info(api_url: str, backend: str) -> Dict[str, object]:
+    """Query GitHub latest release API and return release metadata plus matching ZIP assets."""
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"}
+    gh_token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+    req = urllib.request.Request(api_url, headers=headers)
     with urllib.request.urlopen(req, timeout=30) as resp:
         payload = json.loads(resp.read().decode("utf-8"))
+    tag_name = str(payload.get("tag_name", "")).strip()
+    published_at = str(payload.get("published_at", "")).strip()
+    commit = extract_commit_from_tag(tag_name)
     assets = payload.get("assets", [])
     patterns = BACKEND_ASSET_PATTERNS.get(backend, ())
     matched: List[Tuple[str, str]] = []
@@ -306,7 +509,18 @@ def resolve_github_release_urls(api_url: str, backend: str) -> List[Tuple[str, s
             if name.endswith(pattern) and dl_url:
                 matched.append((name, dl_url))
                 break
-    return matched
+    return {
+        "tag_name": tag_name,
+        "commit": commit,
+        "published_at": published_at,
+        "assets": matched,
+    }
+
+
+def resolve_github_release_urls(api_url: str, backend: str) -> List[Tuple[str, str]]:
+    """Query GitHub latest release API for matching stable-diffusion.cpp ZIP assets."""
+    info = resolve_github_release_info(api_url, backend)
+    return list(info["assets"])  # type: ignore[arg-type]
 
 
 def safe_extract_zip(zip_path: Path, dest_dir: Path) -> List[Path]:
@@ -323,42 +537,111 @@ def safe_extract_zip(zip_path: Path, dest_dir: Path) -> List[Path]:
     return extracted
 
 
-def download_atomic(url: str, dest_path: Path, expected_sha256: Optional[str] = None) -> Tuple[int, str]:
-    """Download URL to a .part file, verify optional SHA-256, and rename atomically."""
+def download_atomic(
+    url: str,
+    dest_path: Path,
+    expected_sha256: Optional[str] = None,
+    _retry_416: bool = True,
+) -> Tuple[int, str]:
+    """Download URL to a .part file with Range resume, verify size/SHA-256, and rename."""
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_path.with_name(dest_path.name + ".part")
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    hasher = hashlib.sha256()
-    total_bytes = 0
+
+    existing_size = 0
+    if part_path.is_file():
+        try:
+            existing_size = part_path.stat().st_size
+        except OSError:
+            existing_size = 0
+
+    headers: Dict[str, str] = {"User-Agent": USER_AGENT}
+    if existing_size > 0:
+        headers["Range"] = f"bytes={existing_size}-"
+        print(f"  Resuming from {format_bytes(existing_size)} ({part_path.name})")
+
+    req = urllib.request.Request(url, headers=headers)
 
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp, open(part_path, "wb") as out_file:
-            content_len_hdr = resp.headers.get("Content-Length")
-            expected_len = int(content_len_hdr) if content_len_hdr and content_len_hdr.isdigit() else 0
-            last_pct = -1
+        resp = urllib.request.urlopen(req, timeout=60)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 416 and existing_size > 0:
+            range_total = parse_content_range_total(exc.headers.get("Content-Range"))
+            if range_total > 0 and existing_size == range_total:
+                digest = compute_sha256(part_path)
+                if expected_sha256 and digest.lower() != expected_sha256.strip().lower():
+                    part_path.unlink(missing_ok=True)
+                    raise RuntimeError(
+                        f"SHA-256 mismatch for {dest_path.name}: expected {expected_sha256}, got {digest}"
+                    )
+                os.replace(part_path, dest_path)
+                return existing_size, digest
+            if _retry_416:
+                print("  [WARN] Existing .part size rejected by server (HTTP 416); restarting download.")
+                part_path.unlink(missing_ok=True)
+                return download_atomic(url, dest_path, expected_sha256, _retry_416=False)
+        raise
+
+    with resp:
+        status = getattr(resp, "status", 200)
+        content_len_hdr = resp.headers.get("Content-Length")
+        content_len = int(content_len_hdr) if content_len_hdr and content_len_hdr.isdigit() else 0
+
+        if status == 206 and existing_size > 0:
+            mode = "ab"
+            total_bytes = existing_size
+            range_total = parse_content_range_total(resp.headers.get("Content-Range"))
+            if range_total > 0:
+                expected_len = range_total
+            elif content_len > 0:
+                expected_len = existing_size + content_len
+            else:
+                expected_len = 0
+        else:
+            if existing_size > 0:
+                print("  [INFO] Server returned HTTP 200 (no Range support); restarting from byte 0.")
+            mode = "wb"
+            total_bytes = 0
+            expected_len = content_len
+
+        last_pct = -5
+        last_report_ts = time.monotonic()
+
+        with open(part_path, mode) as out_file:
             while True:
                 chunk = resp.read(CHUNK_SIZE)
                 if not chunk:
                     break
                 out_file.write(chunk)
-                hasher.update(chunk)
                 total_bytes += len(chunk)
+                now = time.monotonic()
                 if expected_len > 0:
                     pct = int((total_bytes * 100) / expected_len)
-                    if pct >= last_pct + 10 or pct == 100:
-                        print(f"  Progress: {pct:3d}% ({format_bytes(total_bytes)} / {format_bytes(expected_len)})")
+                    if pct >= last_pct + 5 or pct == 100 or (now - last_report_ts) >= 5.0:
+                        print(
+                            f"  Progress: {pct:3d}% ({format_bytes(total_bytes)} / {format_bytes(expected_len)})",
+                            flush=True,
+                        )
                         last_pct = pct
-        digest = hasher.hexdigest()
-        if expected_sha256 and digest.lower() != expected_sha256.strip().lower():
-            raise RuntimeError(
-                f"SHA-256 mismatch for {dest_path.name}: expected {expected_sha256}, got {digest}"
-            )
-        os.replace(part_path, dest_path)
-        return total_bytes, digest
-    except Exception:
-        if part_path.exists():
-            part_path.unlink()
-        raise
+                        last_report_ts = now
+                elif (now - last_report_ts) >= 5.0:
+                    print(f"  Progress: {format_bytes(total_bytes)} downloaded", flush=True)
+                    last_report_ts = now
+
+    if expected_len > 0 and total_bytes != expected_len:
+        raise RuntimeError(
+            f"Incomplete download for {dest_path.name}: received {total_bytes} bytes, "
+            f"expected {expected_len} bytes. Re-run to resume from {part_path.name}."
+        )
+
+    digest = compute_sha256(part_path)
+    if expected_sha256 and digest.lower() != expected_sha256.strip().lower():
+        part_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"SHA-256 mismatch for {dest_path.name}: expected {expected_sha256}, got {digest}"
+        )
+
+    os.replace(part_path, dest_path)
+    return total_bytes, digest
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -379,9 +662,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--backend",
-        choices=("cuda", "vulkan", "cpu"),
-        default="cuda",
-        help="Binary backend variant for sd-cpp (default: cuda).",
+        choices=("auto", "cuda", "vulkan", "cpu"),
+        default="auto",
+        help="Binary backend variant for sd-cpp (default: auto).",
     )
     parser.add_argument("--models-dir", default=None, help="Override MODELS_DIR target path.")
     parser.add_argument("--upscalers-dir", default=None, help="Override UPSCALERS_DIR target path.")
@@ -391,6 +674,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[],
         help="Override manifest URL as KEY=URL (repeatable).",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-download assets even if valid target files or binaries already exist.",
+    )
+    parser.add_argument(
+        "--keep-archives",
+        action="store_true",
+        help="Retain downloaded .zip archives after extraction instead of deleting them.",
+    )
+    parser.add_argument(
+        "--check-updates",
+        action="store_true",
+        help="Check GitHub latest release for existing sd-cpp binaries and update if outdated.",
+    )
+    parser.add_argument(
+        "--check-only",
+        action="store_true",
+        help="Check and report version status without downloading or modifying files.",
     )
     parser.add_argument(
         "--dry-run",
@@ -427,6 +730,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 2
 
+    effective_backend = detect_backend() if args.backend == "auto" else args.backend
+
     models_dir = resolve_dir(
         project_root,
         args.models_dir or get_setting(env_map, "MODELS_DIR", "models"),
@@ -439,23 +744,37 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         project_root,
         args.sd_bin_dir or get_setting(env_map, "SD_BIN_DIR", "bin/stable-diffusion.cpp"),
     )
+    default_sd_cli = "sd-cli.exe" if os.name == "nt" else "sd-cli"
+    sd_cli_bin = get_setting(env_map, "SD_CLI_BIN", default_sd_cli)
     dir_map = {
         "models": models_dir,
         "upscalers": upscalers_dir,
         "sd_bin": sd_bin_dir,
     }
 
-    assets = select_assets(components, args.backend)
+    assets = select_assets(components, effective_backend)
     if not assets:
         print("[INFO] No assets matched the requested selection.")
         return 0
 
+    backend_display = (
+        f"{effective_backend} (auto-detected)" if args.backend == "auto" else effective_backend
+    )
     print(f"Project root  : {project_root}")
     print(f"Models dir    : {models_dir}")
     print(f"Upscalers dir : {upscalers_dir}")
     print(f"SD bin dir    : {sd_bin_dir}")
-    print(f"Backend       : {args.backend}")
-    print(f"Mode          : {'DRY-RUN (no network)' if args.dry_run else 'DOWNLOAD'}")
+    print(f"Backend       : {backend_display}")
+    mode_label = (
+        "DRY-RUN (no network)"
+        if args.dry_run
+        else ("CHECK-ONLY (no downloads)" if args.check_only else "DOWNLOAD")
+    )
+    print(f"Mode          : {mode_label}")
+    if args.check_updates and not args.dry_run:
+        print("Update check  : ON (sd-cpp compared against latest GitHub release)")
+    if args.force:
+        print("Force         : ON (re-downloading existing files)")
     print("")
 
     failures = 0
@@ -467,21 +786,120 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"  Destination : {dest_path}")
         print(f"  Source URL  : {url}")
 
+        is_github_sd = spec.extract_zip and spec.target_kind == "sd_bin" and "api.github.com/repos/" in url
+        sd_cli_path = target_dir / sd_cli_bin
+        prefetched_release: Optional[Dict[str, object]] = None
+
+        # --check-only: report version status without downloading or modifying files.
+        if args.check_only:
+            if is_github_sd:
+                if is_valid_existing_file(sd_cli_path):
+                    local_tag, local_commit = get_local_sd_version(sd_cli_path, target_dir)
+                    local_desc = local_tag or (f"commit {local_commit}" if local_commit else "unknown")
+                else:
+                    local_tag, local_commit, local_desc = "", "", "missing"
+                if args.dry_run:
+                    print(f"  [DRY-RUN] Local: {local_desc} (would query latest GitHub release)")
+                    print("")
+                    continue
+                try:
+                    info = resolve_github_release_info(url, spec.backend or effective_backend)
+                    remote_tag = str(info.get("tag_name", ""))
+                    remote_commit = str(info.get("commit", ""))
+                    if local_desc == "missing":
+                        print(f"  [MISSING] stable-diffusion.cpp not installed (latest={remote_tag})")
+                    elif is_sd_version_match(local_tag, local_commit, remote_tag, remote_commit):
+                        print(f"  [UP-TO-DATE] stable-diffusion.cpp ({remote_tag}, commit {remote_commit or local_commit})")
+                    else:
+                        print(f"  [UPDATE AVAILABLE] stable-diffusion.cpp: local={local_desc} -> latest={remote_tag}")
+                except (urllib.error.URLError, OSError, RuntimeError, ValueError) as exc:
+                    print(f"  [WARN] Could not check latest release ({exc}); local={local_desc}")
+            else:
+                if is_valid_existing_file(dest_path, spec.sha256):
+                    print(f"  [OK] Present ({format_bytes(dest_path.stat().st_size)})")
+                else:
+                    print(f"  [MISSING] {dest_path}")
+            print("")
+            continue
+
+        # Skip already-present valid assets unless --force is passed (or --check-updates finds newer sd-cpp).
+        if not args.force:
+            if spec.extract_zip and spec.target_kind == "sd_bin":
+                if is_valid_existing_file(sd_cli_path):
+                    if args.check_updates and is_github_sd and not args.dry_run:
+                        local_tag, local_commit = get_local_sd_version(sd_cli_path, target_dir)
+                        local_desc = local_tag or (f"commit {local_commit}" if local_commit else "unknown")
+                        try:
+                            info = resolve_github_release_info(url, spec.backend or effective_backend)
+                            remote_tag = str(info.get("tag_name", ""))
+                            remote_commit = str(info.get("commit", ""))
+                            remote_pub = str(info.get("published_at", ""))
+                            if is_sd_version_match(local_tag, local_commit, remote_tag, remote_commit):
+                                print(
+                                    f"  [UP-TO-DATE] stable-diffusion.cpp ({remote_tag}, commit {remote_commit or local_commit})"
+                                )
+                                if not (target_dir / SD_VERSION_META_FILE).is_file():
+                                    write_sd_version_meta(
+                                        target_dir,
+                                        remote_tag,
+                                        remote_commit or local_commit,
+                                        remote_pub,
+                                        spec.backend or effective_backend,
+                                        [],
+                                    )
+                                print("")
+                                continue
+                            print(
+                                f"  [UPDATE AVAILABLE] stable-diffusion.cpp: local={local_desc} -> latest={remote_tag}"
+                            )
+                            prefetched_release = info
+                        except (urllib.error.URLError, OSError, RuntimeError, ValueError) as exc:
+                            print(
+                                f"  [WARN] Could not check latest release ({exc}); keeping existing binary."
+                            )
+                            print("")
+                            continue
+                    else:
+                        if args.dry_run and args.check_updates and is_github_sd:
+                            print(
+                                f"  [DRY-RUN] Binary present: {sd_cli_path} (would check latest GitHub release)"
+                            )
+                        else:
+                            print(f"  [SKIP] Binary already present: {sd_cli_path} (use --force to re-download)")
+                        print("")
+                        continue
+            elif is_valid_existing_file(dest_path, spec.sha256):
+                size_str = format_bytes(dest_path.stat().st_size)
+                print(f"  [SKIP] Valid file already present ({size_str}) (use --force to re-download)")
+                print("")
+                continue
+
         if args.dry_run:
             if spec.extract_zip:
-                print(f"  Action      : Would download archive and extract into {target_dir}")
+                keep_note = " (keep archive)" if args.keep_archives else " and remove archive"
+                print(f"  Action      : Would download archive, extract into {target_dir}{keep_note}")
             else:
-                print("  Action      : Would download atomically via .part file")
+                part_path = dest_path.with_name(dest_path.name + ".part")
+                if part_path.is_file() and part_path.stat().st_size > 0:
+                    print(
+                        f"  Action      : Would resume download from {format_bytes(part_path.stat().st_size)} via {part_path.name}"
+                    )
+                else:
+                    print("  Action      : Would download atomically via .part file")
             print("")
             continue
 
         try:
             if "api.github.com/repos/" in url and spec.extract_zip:
-                matched = resolve_github_release_urls(url, spec.backend or args.backend)
+                info = prefetched_release or resolve_github_release_info(
+                    url, spec.backend or effective_backend
+                )
+                matched = list(info.get("assets", []))  # type: ignore[arg-type]
                 if not matched:
                     raise RuntimeError(
-                        f"No matching release asset found for backend '{args.backend}' at {url}"
+                        f"No matching release asset found for backend '{effective_backend}' at {url}"
                     )
+                fetched_names: List[str] = []
                 for asset_name, asset_url in matched:
                     archive_dest = target_dir / asset_name
                     print(f"  Fetching archive: {asset_name}")
@@ -489,12 +907,32 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"  Saved {format_bytes(size)} | SHA-256: {digest}")
                     extracted = safe_extract_zip(archive_dest, target_dir)
                     print(f"  Extracted {len(extracted)} entries into {target_dir}")
+                    fetched_names.append(asset_name)
+                    if not args.keep_archives and archive_dest.is_file():
+                        archive_dest.unlink()
+                        print(f"  Removed archive: {archive_dest.name}")
+                remote_tag = str(info.get("tag_name", ""))
+                remote_commit = str(info.get("commit", ""))
+                remote_pub = str(info.get("published_at", ""))
+                if remote_tag or remote_commit:
+                    write_sd_version_meta(
+                        target_dir,
+                        remote_tag,
+                        remote_commit,
+                        remote_pub,
+                        spec.backend or effective_backend,
+                        fetched_names,
+                    )
+                    print(f"  Recorded version: {remote_tag or remote_commit} ({SD_VERSION_META_FILE})")
             else:
                 size, digest = download_atomic(url, dest_path, spec.sha256)
                 print(f"  Saved {format_bytes(size)} | SHA-256: {digest}")
                 if spec.extract_zip:
                     extracted = safe_extract_zip(dest_path, target_dir)
                     print(f"  Extracted {len(extracted)} entries into {target_dir}")
+                    if not args.keep_archives and dest_path.is_file():
+                        dest_path.unlink()
+                        print(f"  Removed archive: {dest_path.name}")
         except (urllib.error.URLError, OSError, RuntimeError, zipfile.BadZipFile) as exc:
             failures += 1
             print(f"  [ERROR] Failed to fetch {spec.key}: {exc}", file=sys.stderr)
